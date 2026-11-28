@@ -2354,7 +2354,7 @@
     }
   },
   "finish_run": {
-    "description": "Finish with a concise digest and evidence; unresolved submissions cannot be completed.",
+    "description": "Finish with a concise digest and evidence (workspace file paths or URLs, not notes); unresolved submissions cannot be completed.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -480,8 +480,15 @@ impl Engine {
             } else {
                 let mut roots = READ_ROOTS.to_vec();
                 roots.push("output");
-                let path =
-                    self.safe_path(item, &roots, &["md", "json", "pdf", "jpg", "png", "txt"])?;
+                let path = self
+                    .safe_path(item, &roots, &["md", "json", "pdf", "jpg", "png", "txt"])
+                    .map_err(|mut err| {
+                        err.message = format!(
+                            "Evidence lists workspace file paths or http(s) URLs; put notes in the summary. {}",
+                            err.message
+                        );
+                        err
+                    })?;
                 if !path.is_file() {
                     return Err(Error::new(
                         "missing_resource",

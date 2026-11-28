@@ -350,6 +350,22 @@ fn unknown_outcome_blocks_retry_and_run_completion_forever() {
     assert_eq!(completed["ok"], false);
 }
 #[test]
+fn prose_evidence_is_refused_with_what_evidence_takes() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 1);
+    let refused = h.call("finish_run",&json!({"run_id":run,"status":"completed","summary":"done","evidence":["Checked the listing; it was stale."],"idempotency_key":"finish"}));
+    assert_eq!(refused["error"]["code"], "path_denied");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("put notes in the summary")
+    );
+    let finished = h.call("finish_run",&json!({"run_id":run,"status":"completed","summary":"Checked the listing; it was stale.","evidence":["https://jobs.example.com/acme/123"],"idempotency_key":"finish"}));
+    assert_eq!(finished["ok"], true);
+}
+#[test]
 fn changed_answers_do_not_start_reserved_submission() {
     let dir = fixture();
     let h = Engine::open(dir.path()).unwrap();
