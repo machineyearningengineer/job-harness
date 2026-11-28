@@ -27,8 +27,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Tunnel {
     target: String,
     identity: Option<PathBuf>,
-    /// The owner's login on the server (`--owner`), which opens owner windows for the
-    /// chat sessions the owner types in; the agent's own login cannot.
+    /// The owner's login on the server (`--owner`), which lists and approves the
+    /// agent's mail and calendar asks; the agent's own login cannot.
     owner: Option<String>,
     /// The server sockets to forward, in order; one with a `$` is expanded by the
     /// server's shell once.
@@ -190,41 +190,64 @@ impl Tunnel {
         command
     }
 
-    /// Tell the server, as the owner's login, `open SESSION SECONDS` or `close SESSION`
-    /// (its forced command takes nothing else). Its own master is kept a while, so
-    /// each turn after the first costs one round trip. `None` without `--owner`.
-    pub fn owner(&self, words: &str) -> Option<Result<(), String>> {
+    /// Ask the server, as the owner's login, `pending`, `approve ID` or `discard ID`
+    /// (its forced command takes nothing else) and return its answer's data. A login
+    /// of its own each time: rare, and nothing is left running. `None` without
+    /// `--owner`.
+    pub fn owner(&self, words: &str) -> Option<Result<serde_json::Value, String>> {
         let owner = self.owner.as_ref()?;
-        let ssh = |args: &[&str]| {
-            let mut command = Command::new("ssh");
-            command.arg("-S").arg(self.dir.join("o"));
-            command.args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-o",
-                "ForwardAgent=no",
-            ]);
-            if let Some(identity) = &self.identity {
-                command
-                    .args(["-o", "IdentitiesOnly=yes", "-i"])
-                    .arg(identity);
-            }
-            command.args(args).arg(owner).stdin(Stdio::null());
+        let mut command = Command::new("ssh");
+        command.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]);
+        if let Some(identity) = &self.identity {
             command
-        };
-        if quiet(&mut ssh(&["-O", "check"])).is_err() {
-            // Backgrounded after it connects; no pipes, so nothing waits on it.
-            let started = ssh(&["-M", "-f", "-N", "-o", "ControlPersist=600"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if !started.is_ok_and(|status| status.success()) {
-                return Some(Err(format!("ssh {owner} did not connect")));
-            }
+                .args(["-o", "IdentitiesOnly=yes", "-i"])
+                .arg(identity);
         }
-        Some(quiet(ssh(&["-T"]).args(["--", words])).map(|_| ()))
+        command
+            .args(["-T", owner, "--", words])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => return Some(Err(format!("Could not run ssh: {err}"))),
+        };
+        // Read while it runs (a long list would fill a pipe nobody reads); an approval
+        // waits for the send itself, and a dead link ends ssh by its keepalives.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let output = match rx.recv_timeout(Duration::from_secs(180)) {
+            Ok(Ok(output)) => output,
+            Ok(Err(err)) => return Some(Err(format!("Could not run ssh: {err}"))),
+            Err(_) => return Some(Err(format!("{owner} did not answer"))),
+        };
+        let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Some(Err(format!("{owner} did not answer: {why}")));
+        };
+        Some(if reply["ok"] == true {
+            Ok(reply["data"].clone())
+        } else {
+            Err(reply["error"]["message"]
+                .as_str()
+                .unwrap_or("refused")
+                .to_owned())
+        })
     }
 
     /// Forward `local` (removed first if stale) to the server's Unix socket.
@@ -257,12 +280,6 @@ impl Tunnel {
         let mut command = self.ssh();
         command.args(["-O", "exit", &self.target]);
         let _ = quiet(&mut command);
-        if let Some(owner) = &self.owner {
-            let mut command = Command::new("ssh");
-            command.arg("-S").arg(self.dir.join("o"));
-            command.args(["-O", "exit", owner]).stdin(Stdio::null());
-            let _ = quiet(&mut command);
-        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 

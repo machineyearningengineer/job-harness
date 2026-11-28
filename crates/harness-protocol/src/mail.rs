@@ -1,21 +1,21 @@
 //! The `mail` tool of `jh serve`: Gmail and Google Calendar through Executor
-//! (<https://executor.sh>), with outbound actions gated by owner presence.
+//! (<https://executor.sh>). The agent can only ask for what reaches other people.
 //!
 //! The credential (an Executor OAuth refresh token) belongs to the server's user, in
 //! `~/.config/job-harness/mail.json` (0600), never in the ledger and never reachable
 //! by an agent that only calls the socket. Reading, drafting and archiving always run.
-//! Sending, answering an invitation and creating an event run only inside an owner
-//! window for the caller's chat session ([`crate::owner`]); otherwise a send is saved
-//! as a draft and the answer is `needs_owner`. Every gated attempt is recorded in the
-//! ledger's event log. Without `mail.json` nothing changes: the tool answers
-//! `mail_not_connected`.
-use crate::owner::Windows;
+//! Sending, answering an invitation and creating an event never run on the agent's
+//! call: the call is kept as an ask (a send is also saved as a draft) and answered
+//! `needs_owner`. Only the owner, on the owner socket ([`crate::owner`]), sees the
+//! exact ask and approves or discards it; approving runs it. Every ask, approval and
+//! outcome is recorded in the ledger's event log. Without `mail.json` nothing changes:
+//! the tool answers `mail_not_connected`.
 use harness_core::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -32,10 +32,13 @@ const FREE: &[&str] = &[
     "calendar.calendars",
     "calendar.freeBusy",
 ];
-/// Actions that reach other people: only inside an owner window.
+/// Actions that reach other people: only when the owner approves the exact ask.
 const GATED: &[&str] = &["gmail.send", "calendar.respond", "calendar.createEvent"];
 /// The audit events' tool name in the ledger.
 const AUDIT: &str = "mail_gate";
+/// Asks waiting for the owner, at most, and for how long.
+const MAX_ASKS: usize = 20;
+const ASK_LIFE: Duration = Duration::from_secs(24 * 3600);
 pub const EXECUTOR_MCP: &str = "https://mcp.executor.sh/mcp";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,47 +106,197 @@ fn refuse(code: &str, message: impl Into<String>, recovery: &str) -> Value {
     envelope(false, Value::Null, Some((code, message.into(), recovery)))
 }
 
-/// What the audit says about an action, without its body.
-fn summary(action: &str, input: &Value) -> String {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Text,
+    Flag,
+    Number,
+    Texts,
+}
+
+/// The fields an action that writes may carry, with their kinds; `None` for reads,
+/// which pass through. Anything else (another mailbox's `from`, another calendar, a
+/// raw message) is refused, so what the owner approves is all that is sent.
+fn fields(action: &str) -> Option<&'static [(&'static str, Kind, bool)]> {
+    use Kind::*;
+    Some(match action {
+        "gmail.send" | "gmail.draft" => &[
+            ("to", Texts, false),
+            ("cc", Texts, false),
+            ("bcc", Texts, false),
+            ("subject", Text, false),
+            ("body", Text, true),
+            ("html", Flag, false),
+            ("replyToMessageId", Text, false),
+            ("replyAll", Flag, false),
+        ],
+        "gmail.modify" => &[
+            ("threadIds", Texts, true),
+            ("archive", Flag, false),
+            ("read", Flag, false),
+            ("starred", Flag, false),
+            ("addLabels", Texts, false),
+            ("removeLabels", Texts, false),
+        ],
+        "calendar.respond" => &[
+            ("eventId", Text, true),
+            ("response", Text, true),
+            ("comment", Text, false),
+        ],
+        "calendar.createEvent" => &[
+            ("summary", Text, true),
+            ("start", Text, true),
+            ("end", Text, false),
+            ("minutes", Number, false),
+            ("description", Text, false),
+            ("location", Text, false),
+            ("attendees", Texts, false),
+            ("meet", Flag, false),
+            ("timeZone", Text, false),
+        ],
+        _ => return None,
+    })
+}
+
+/// Refuse an input with fields the action does not take, or of the wrong kind.
+fn check(action: &str, input: &serde_json::Map<String, Value>) -> Result<(), String> {
+    if action == "gmail.modify" && input.get("trash").is_some_and(|v| !v.is_null()) {
+        return Err("Moving mail to the trash is not offered; archive it instead.".into());
+    }
+    let Some(allowed) = fields(action) else {
+        return Ok(());
+    };
+    for (name, value) in input {
+        let Some((_, kind, _)) = allowed.iter().find(|(field, ..)| field == name) else {
+            return Err(format!("{action} does not take '{name}'"));
+        };
+        let fits = match kind {
+            _ if value.is_null() => true,
+            Kind::Text => value.is_string(),
+            Kind::Flag => value.is_boolean(),
+            Kind::Number => value.is_number(),
+            Kind::Texts => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+        };
+        if !fits {
+            return Err(format!("{action}: '{name}' has the wrong type"));
+        }
+    }
+    if let Some((name, ..)) = allowed
+        .iter()
+        .find(|(name, _, required)| *required && input.get(*name).is_none_or(Value::is_null))
+    {
+        return Err(format!("{action} needs '{name}'"));
+    }
+    if action == "gmail.modify"
+        && input["addLabels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|label| ["TRASH", "SPAM"].contains(&label.to_ascii_uppercase().as_str()))
+    {
+        return Err("Moving mail to the trash or spam is not offered.".into());
+    }
+    if action == "calendar.respond"
+        && !["accepted", "declined", "tentative"]
+            .contains(&input["response"].as_str().unwrap_or(""))
+    {
+        return Err("response is accepted, declined or tentative".into());
+    }
+    Ok(())
+}
+
+/// The ask as the owner reads it before approving: everything that will be sent.
+fn preview(action: &str, input: &Value) -> String {
+    let text = |key: &str| input[key].as_str().unwrap_or_default();
     let list = |key: &str| {
         input[key]
             .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines = Vec::new();
+    let mut line = |label: &str, value: String| {
+        if !value.is_empty() {
+            lines.push(format!("{label}: {value}"));
+        }
     };
     match action {
-        "gmail.send" => format!(
-            "{action} to [{}] cc [{}] bcc [{}] subject {:?} reply_to {}",
-            list("to"),
-            list("cc"),
-            list("bcc"),
-            input["subject"].as_str().unwrap_or_default(),
-            input["replyToMessageId"].as_str().unwrap_or("-")
-        ),
-        "calendar.respond" => format!(
-            "{action} {} event {}",
-            input["response"].as_str().unwrap_or_default(),
-            input["eventId"].as_str().unwrap_or_default()
-        ),
-        _ => format!(
-            "{action} {:?} at {} with [{}]",
-            input["summary"].as_str().unwrap_or_default(),
-            input["start"].as_str().unwrap_or_default(),
-            list("attendees")
-        ),
+        "gmail.send" => {
+            line("To", list("to"));
+            line("Cc", list("cc"));
+            line("Bcc", list("bcc"));
+            line("Subject", text("subject").to_owned());
+            if !text("replyToMessageId").is_empty() {
+                let who = match (input["to"].is_array(), input["replyAll"] == true) {
+                    (_, true) => "its sender and everyone on it",
+                    (false, false) => "its sender",
+                    (true, false) => "the addresses above",
+                };
+                line(
+                    "Reply",
+                    format!("to message {}, to {who}", text("replyToMessageId")),
+                );
+            }
+            format!("Send this email?\n{}\n\n{}", lines.join("\n"), text("body"))
+        }
+        "calendar.respond" => {
+            line("Answer", text("response").to_owned());
+            line("Invitation", text("eventId").to_owned());
+            line("Note", text("comment").to_owned());
+            format!("Answer this invitation?\n{}", lines.join("\n"))
+        }
+        _ => {
+            line("Title", text("summary").to_owned());
+            line("Start", text("start").to_owned());
+            line("End", text("end").to_owned());
+            line(
+                "Minutes",
+                input["minutes"]
+                    .as_u64()
+                    .map(|m| m.to_string())
+                    .unwrap_or_default(),
+            );
+            line("Where", text("location").to_owned());
+            line("Invite", list("attendees"));
+            if input["meet"] == true {
+                line("Meet", "yes".into());
+            }
+            format!(
+                "Create this event?\n{}\n\n{}",
+                lines.join("\n"),
+                text("description")
+            )
+        }
     }
+}
+
+/// One line for the audit, without the body.
+fn summary(action: &str, input: &Value) -> String {
+    let head = preview(action, input);
+    let head = head.split("\n\n").next().unwrap_or_default();
+    head.lines().skip(1).collect::<Vec<_>>().join("; ")
+}
+
+/// A gated call waiting for the owner.
+struct Ask {
+    id: String,
+    key: String,
+    action: String,
+    input: Value,
+    drafted: Value,
+    at: Instant,
 }
 
 pub struct Mail {
     google: Google,
     engine: Arc<Engine>,
-    windows: Windows,
+    asks: Mutex<Vec<Ask>>,
 }
 
 /// Executor's Google tools with the credential in `path`.
@@ -161,11 +314,11 @@ enum Failure {
 }
 
 impl Mail {
-    pub fn new(path: PathBuf, engine: Arc<Engine>, windows: Windows) -> Self {
+    pub fn new(path: PathBuf, engine: Arc<Engine>) -> Self {
         Self {
             google: Google::new(path),
             engine,
-            windows,
+            asks: Mutex::new(Vec::new()),
         }
     }
 
@@ -188,14 +341,20 @@ impl Mail {
         Ok(tokio::task::spawn_blocking(move || engine.recorded_external(AUDIT, &key)).await??)
     }
 
-    /// One `mail` tool call: `{action, input, session?, idempotency_key?}`.
+    fn asks(&self) -> std::sync::MutexGuard<'_, Vec<Ask>> {
+        let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
+        asks.retain(|ask| ask.at.elapsed() < ASK_LIFE);
+        asks
+    }
+
+    /// One `mail` tool call from the agent: `{action, input, idempotency_key?}`.
     pub async fn call(&self, args: &Value) -> Value {
         match self.call_inner(args).await {
             Ok(out) => out,
             Err(err) => refuse(
                 "mail_failed",
                 err.to_string(),
-                "Check the server's mail connection; a gated action with an idempotency_key is never repeated blindly.",
+                "Check the server's mail connection; a gated action is never repeated blindly.",
             ),
         }
     }
@@ -211,8 +370,8 @@ impl Mail {
             ));
         }
         let mut input = match &args["input"] {
-            Value::Null => json!({}),
-            Value::Object(_) => args["input"].clone(),
+            Value::Null => serde_json::Map::new(),
+            Value::Object(map) => map.clone(),
             _ => {
                 return Ok(refuse(
                     "invalid_arguments",
@@ -221,21 +380,21 @@ impl Mail {
                 ));
             }
         };
-        if action == "gmail.modify" && input["trash"] == true {
+        // The mailbox is the server's; whatever the agent named is dropped.
+        input.remove("account");
+        if let Err(message) = check(action, &input) {
             return Ok(refuse(
-                "tool_denied",
-                "Moving mail to the trash is not offered.",
-                "Archive it instead (archive: true).",
+                "invalid_arguments",
+                message,
+                "Pass only the fields this action takes.",
             ));
         }
-        let config = load(&self.google.path);
-        if let Some(config) = &config {
-            input["account"] = json!(config.account);
-        }
+        let Some(config) = load(&self.google.path) else {
+            return Ok(not_connected());
+        };
+        input.insert("account".into(), json!(config.account));
+        let input = Value::Object(input);
         if !gated {
-            let Some(config) = config else {
-                return Ok(not_connected());
-            };
             return Ok(match self.google.call(&config, action, &input).await {
                 Ok(value) => envelope(true, value, None),
                 Err(Failure::NotSent(err) | Failure::Unknown(err)) => refuse(
@@ -253,81 +412,154 @@ impl Mail {
             return Ok(refuse(
                 "invalid_arguments",
                 format!("{action} needs an idempotency_key"),
-                "Pass a new idempotency_key for each distinct action; repeat it only to retry the same one.",
+                "Pass a new idempotency_key for each distinct action; repeat it only to ask about the same one.",
             ));
         };
-        let session = args["session"].as_str().unwrap_or_default();
-        let request = json!({"action":action,"input":input,"session":session});
-        let about = summary(action, &input);
-        let (begun, outcome) = (format!("mail:{key}"), format!("mail:{key}:outcome"));
-        if let Some(prior) = self.recorded(outcome.clone()).await? {
+        if let Some(prior) = self.recorded(format!("mail-outcome:{key}")).await? {
             return Ok(replayed(prior));
         }
-        if self.recorded(begun.clone()).await?.is_some() {
+        if self.recorded(format!("mail-begun:{key}")).await?.is_some() {
             return Ok(outcome_unknown(action));
         }
-        let Some(left) = self.windows.remaining(session) else {
-            let mut drafted = Value::Null;
-            if action == "gmail.send"
-                && let Some(config) = &config
-            {
-                drafted = match self.google.call(config, "gmail.draft", &input).await {
-                    Ok(draft) => draft,
-                    Err(Failure::NotSent(err) | Failure::Unknown(err)) => json!({"error": err}),
-                };
-            }
-            let reason = if session.is_empty() {
-                "no chat session was given"
-            } else {
-                "the owner is not in this chat session now"
-            };
-            self.audit(
-                format!("mail-refused:{}", uuid::Uuid::new_v4()),
-                request,
-                json!({"status":"refused","summary":format!("refused {about}"),"session":session,"reason":reason,"idempotency_key":key,"drafted":!drafted.is_null()}),
+        let request = json!({"action":action,"input":input});
+        let existing = self.asks().iter().find(|ask| ask.key == key).map(|ask| {
+            (
+                (ask.id.clone(), ask.drafted.clone()),
+                ask.action == action && ask.input == input,
             )
-            .await?;
-            let message = if action == "gmail.send" && config.is_some() {
-                format!(
-                    "Not sent: {reason}. Saved as a draft instead; the owner has to send it or ask for it in the desktop chat."
+        });
+        let (id, drafted) = match existing {
+            Some((_, false)) => {
+                return Ok(refuse(
+                    "idempotency_conflict",
+                    format!("idempotency_key '{key}' already asks for something else"),
+                    "Use a new idempotency_key for a different action.",
+                ));
+            }
+            Some((ask, true)) => ask,
+            None => {
+                if self.asks().len() >= MAX_ASKS {
+                    return Ok(refuse(
+                        "needs_owner",
+                        "Too many asks are waiting for the owner; nothing was kept.",
+                        "Tell the owner asks are waiting; do not ask again until they answer.",
+                    ));
+                }
+                let drafted = if action == "gmail.send" {
+                    match self.google.call(&config, "gmail.draft", &input).await {
+                        Ok(draft) => draft,
+                        Err(Failure::NotSent(err) | Failure::Unknown(err)) => {
+                            json!({"error": err})
+                        }
+                    }
+                } else {
+                    Value::Null
+                };
+                let id = uuid::Uuid::new_v4().to_string();
+                self.audit(
+                    format!("mail-ask:{key}"),
+                    request.clone(),
+                    json!({"status":"asked","summary":format!("asked: {action} {}", summary(action, &input)),
+                        "ask":id,"request":request,"drafted":drafted}),
                 )
-            } else {
-                format!(
-                    "Not done: {reason}. Only the owner, in the desktop chat, can have this done."
-                )
-            };
-            return Ok(envelope(
-                false,
-                json!({"drafted": drafted, "action": action}),
-                Some((
-                    "needs_owner",
-                    message,
-                    "Tell the owner what is ready and that it needs them; do not retry.",
-                )),
+                .await?;
+                let mut asks = self.asks();
+                if !asks.iter().any(|ask| ask.key == key) {
+                    asks.push(Ask {
+                        id: id.clone(),
+                        key: key.to_owned(),
+                        action: action.to_owned(),
+                        input: input.clone(),
+                        drafted: drafted.clone(),
+                        at: Instant::now(),
+                    });
+                }
+                (id, drafted)
+            }
+        };
+        let message = if action == "gmail.send" {
+            "Not sent: only the owner can send. It is saved as a draft and waits for their approval in the desktop app."
+        } else {
+            "Not done: only the owner can do this. It waits for their approval in the desktop app."
+        };
+        Ok(envelope(
+            false,
+            json!({"action":action,"ask":id,"drafted":drafted,"preview":preview(action, &input)}),
+            Some((
+                "needs_owner",
+                message.into(),
+                "Tell the owner it is ready and waits for them; do not ask again or work around it.",
+            )),
+        ))
+    }
+
+    /// One request from the owner socket: `pending`, `approve ID` or `discard ID`.
+    pub async fn owner(&self, request: &Value) -> Value {
+        match self.owner_inner(request).await {
+            Ok(out) => out,
+            Err(err) => refuse("mail_failed", err.to_string(), "Look at the server's log."),
+        }
+    }
+
+    async fn owner_inner(&self, request: &Value) -> anyhow::Result<Value> {
+        let op = request["op"].as_str().unwrap_or_default();
+        if op == "pending" {
+            let asks: Vec<Value> = self
+                .asks()
+                .iter()
+                .map(|ask| {
+                    json!({"id":ask.id,"action":ask.action,"preview":preview(&ask.action, &ask.input),
+                        "asked_seconds_ago":ask.at.elapsed().as_secs()})
+                })
+                .collect();
+            return Ok(envelope(true, json!({"asks":asks}), None));
+        }
+        let id = request["id"].as_str().unwrap_or_default();
+        let taken = {
+            let mut asks = self.asks();
+            asks.iter()
+                .position(|ask| ask.id == id)
+                .map(|at| asks.remove(at))
+        };
+        let Some(ask) = taken else {
+            return Ok(refuse(
+                "not_found",
+                "No such ask is waiting (answered, expired or the server restarted).",
+                "List the pending asks again.",
             ));
         };
-        let Some(config) = config else {
+        let (action, input, key) = (ask.action.as_str(), &ask.input, ask.key.as_str());
+        let request = json!({"action":action,"input":input});
+        let about = format!("{action} {}", summary(action, input));
+        if op == "discard" {
+            let recorded = json!({"status":"discarded","summary":format!("discarded: {about}")});
+            self.audit(format!("mail-outcome:{key}"), request, recorded.clone())
+                .await?;
+            return Ok(envelope(true, json!({"discarded":true}), None));
+        }
+        let Some(config) = load(&self.google.path) else {
             return Ok(not_connected());
         };
         // Begun before the call, so a crash in between can never be retried blindly.
         if self
             .audit(
-                begun,
+                format!("mail-begun:{key}"),
                 request.clone(),
-                json!({"status":"begun","summary":format!("begun: {about}"),"session":session,"window_seconds_left":left.as_secs()}),
+                json!({"status":"begun","summary":format!("approved, begun: {about}")}),
             )
             .await?
             .is_some()
         {
             return Ok(outcome_unknown(action));
         }
-        let (status, result, error) = match self.google.call(&config, action, &input).await {
+        let (status, result, error) = match self.google.call(&config, action, input).await {
             Ok(value) => ("done", value, None),
             Err(Failure::NotSent(err)) => ("not_sent", Value::Null, Some(err)),
             Err(Failure::Unknown(err)) => ("unknown", Value::Null, Some(err)),
         };
-        let recorded = json!({"status":status,"summary":format!("{status}: {about}"),"session":session,"result":result,"error":error});
-        self.audit(outcome, request, recorded.clone()).await?;
+        let recorded = json!({"status":status,"summary":format!("{status}: {about}"),"result":result,"error":error});
+        self.audit(format!("mail-outcome:{key}"), request, recorded.clone())
+            .await?;
         Ok(match status {
             "done" => envelope(true, json!({"action":action,"result":result}), None),
             _ => replayed(recorded),
@@ -634,10 +866,12 @@ pub async fn connect(account: &str, dry_run: bool) -> anyhow::Result<Value> {
     )
     .await?;
     let endpoint = |name: &str| {
+        // Only over TLS: the device code and the refresh token travel to these.
         server[name]
             .as_str()
+            .filter(|url| url.starts_with("https://"))
             .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("Executor has no {name}"))
+            .ok_or_else(|| anyhow::anyhow!("Executor has no https {name}"))
     };
     let (register, device, token) = (
         endpoint("registration_endpoint")?,

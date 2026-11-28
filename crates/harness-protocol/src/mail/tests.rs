@@ -2,8 +2,7 @@ use super::*;
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    mail: Mail,
-    windows: Windows,
+    mail: Arc<Mail>,
     engine: Arc<Engine>,
 }
 
@@ -26,17 +25,15 @@ fn fixture(connected: bool) -> Fixture {
         save(&path, &config).unwrap();
     }
     let engine = Arc::new(Engine::open(&ledger).unwrap());
-    let windows = Windows::default();
     Fixture {
-        mail: Mail::new(path, engine.clone(), windows.clone()),
+        mail: Arc::new(Mail::new(path, engine.clone())),
         _dir: dir,
-        windows,
         engine,
     }
 }
 
-fn send(session: &str, key: &str) -> Value {
-    json!({"action":"gmail.send","session":session,"idempotency_key":key,
+fn send(key: &str) -> Value {
+    json!({"action":"gmail.send","idempotency_key":key,
         "input":{"to":["someone@example.invalid"],"subject":"Hi","body":"Hello","account":"other@example.invalid"}})
 }
 
@@ -51,101 +48,123 @@ fn audit(f: &Fixture) -> Vec<Value> {
         .collect()
 }
 
+async fn owner(f: &Fixture, op: &str, id: &str) -> Value {
+    f.mail.owner(&json!({"op":op,"id":id})).await
+}
+
 #[tokio::test]
-async fn unattended_send_is_drafted_and_needs_the_owner() {
+async fn a_send_is_drafted_and_waits_for_the_owner() {
     let f = fixture(true);
-    // A cron run or a phone chat: no owner window for its session.
-    let out = f.mail.call(&send("cron-123", "k1")).await;
+    let out = f.mail.call(&send("k1")).await;
     assert_eq!(out["ok"], false, "{out}");
     assert_eq!(out["error"]["code"], "needs_owner");
+    // Saved as a draft in the server's mailbox, whatever account the agent named.
     assert_eq!(out["data"]["drafted"]["path"], "tools.google.gmail.draft");
     assert_eq!(
         out["data"]["drafted"]["input"]["account"],
         "owner@example.invalid"
     );
-    // Without any session at all, the same.
-    let out = f.mail.call(&send("", "k2")).await;
-    assert_eq!(out["error"]["code"], "needs_owner");
-    let events = audit(&f);
-    assert_eq!(events.len(), 2, "{events:?}");
+    // Asking again with the same key is the same ask, not a second draft.
+    let again = f.mail.call(&send("k1")).await;
+    assert_eq!(again["data"]["ask"], out["data"]["ask"]);
+    let pending = f.mail.owner(&json!({"op":"pending"})).await;
+    let asks = pending["data"]["asks"].as_array().unwrap();
+    assert_eq!(asks.len(), 1, "{pending}");
+    let preview = asks[0]["preview"].as_str().unwrap();
     assert!(
-        events.iter().all(|e| e["summary"]
+        preview.contains("To: someone@example.invalid") && preview.ends_with("Hello"),
+        "{preview}"
+    );
+    let events = audit(&f);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]["summary"]
             .as_str()
             .unwrap()
-            .starts_with("refused gmail.send to [someone@example.invalid]")),
+            .starts_with("asked: gmail.send To: someone@example.invalid"),
         "{events:?}"
     );
 }
 
 #[tokio::test]
-async fn a_window_for_another_session_does_not_help() {
+async fn only_the_owners_approval_runs_it_once_and_the_agent_sees_the_outcome() {
     let f = fixture(true);
-    f.windows.open("owner-chat", Duration::from_secs(60));
-    let out = f.mail.call(&send("cron-123", "k1")).await;
-    assert_eq!(out["error"]["code"], "needs_owner", "{out}");
-    for action in ["calendar.respond", "calendar.createEvent"] {
-        let out = f
-            .mail
-            .call(&json!({"action":action,"session":"forged","idempotency_key":action,"input":{"eventId":"e","response":"accepted"}}))
-            .await;
-        assert_eq!(out["error"]["code"], "needs_owner", "{out}");
-        assert!(out["data"]["drafted"].is_null());
+    let ask = f.mail.call(&send("k1")).await["data"]["ask"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = owner(&f, "approve", &ask).await;
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["data"]["result"]["path"], "tools.google.gmail.send");
+    assert_eq!(
+        done["data"]["result"]["input"]["account"],
+        "owner@example.invalid"
+    );
+    // Answered: approving again finds nothing, and the agent's retry replays.
+    assert_eq!(
+        owner(&f, "approve", &ask).await["error"]["code"],
+        "not_found"
+    );
+    let replay = f.mail.call(&send("k1")).await;
+    assert_eq!(replay["ok"], true, "{replay}");
+    assert_eq!(replay["data"]["replayed"], true);
+    let events = audit(&f);
+    for status in ["asked: ", "approved, begun: ", "done: "] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e["summary"].as_str().unwrap().starts_with(status)),
+            "{events:?}"
+        );
     }
 }
 
 #[tokio::test]
-async fn the_owner_window_allows_once_and_replays_and_expires() {
+async fn a_discarded_ask_never_runs() {
     let f = fixture(true);
-    f.windows.open("owner-chat", Duration::from_millis(300));
-    let out = f.mail.call(&send("owner-chat", "k1")).await;
-    assert_eq!(out["ok"], true, "{out}");
-    assert_eq!(out["data"]["result"]["path"], "tools.google.gmail.send");
-    // The agent cannot pick another mailbox.
+    let ask = f.mail.call(&send("k1")).await["data"]["ask"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(owner(&f, "discard", &ask).await["ok"], true);
     assert_eq!(
-        out["data"]["result"]["input"]["account"],
-        "owner@example.invalid"
+        owner(&f, "approve", &ask).await["error"]["code"],
+        "not_found"
     );
-    // The same key is the same action: its recorded outcome, nothing sent again.
-    let again = f.mail.call(&send("owner-chat", "k1")).await;
-    assert_eq!(again["data"]["replayed"], true, "{again}");
-    let summaries: Vec<String> = audit(&f)
-        .iter()
-        .map(|e| e["summary"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(summaries.len(), 2, "{summaries:?}");
-    assert!(
-        summaries
-            .iter()
-            .any(|s| s.starts_with("begun: gmail.send to [someone@example.invalid]")),
-        "{summaries:?}"
-    );
-    assert!(
-        summaries.iter().any(|s| s.starts_with("done: gmail.send")),
-        "{summaries:?}"
-    );
-    // After the window closes, sending is refused again.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let late = f.mail.call(&send("owner-chat", "k2")).await;
-    assert_eq!(late["error"]["code"], "needs_owner", "{late}");
-    f.windows.open("owner-chat", Duration::from_secs(60));
-    f.windows.close("owner-chat");
-    let closed = f.mail.call(&send("owner-chat", "k3")).await;
-    assert_eq!(closed["error"]["code"], "needs_owner", "{closed}");
+    let replay = f.mail.call(&send("k1")).await;
+    assert_eq!(replay["ok"], false);
+    assert_eq!(replay["data"]["recorded"]["status"], "discarded");
 }
 
 #[tokio::test]
 async fn a_begun_send_without_outcome_is_never_repeated() {
     let f = fixture(true);
     f.engine
-        .record_external(AUDIT, "mail:k1", &json!({}), &json!({"status":"begun"}))
+        .record_external(
+            AUDIT,
+            "mail-begun:k1",
+            &json!({}),
+            &json!({"status":"begun"}),
+        )
         .unwrap();
-    f.windows.open("owner-chat", Duration::from_secs(60));
-    let out = f.mail.call(&send("owner-chat", "k1")).await;
+    let out = f.mail.call(&send("k1")).await;
     assert_eq!(out["error"]["code"], "outcome_unknown", "{out}");
 }
 
 #[tokio::test]
-async fn reading_and_drafting_run_without_the_owner_and_nothing_else_does() {
+async fn one_key_cannot_ask_for_two_things() {
+    let f = fixture(true);
+    f.mail.call(&send("k1")).await;
+    let mut other = send("k1");
+    other["input"]["to"] = json!(["else@example.invalid"]);
+    assert_eq!(
+        f.mail.call(&other).await["error"]["code"],
+        "idempotency_conflict"
+    );
+}
+
+#[tokio::test]
+async fn reading_and_drafting_run_and_writes_take_only_their_fields() {
     let f = fixture(true);
     let read = f
         .mail
@@ -157,38 +176,78 @@ async fn reading_and_drafting_run_without_the_owner_and_nothing_else_does() {
         .call(&json!({"action":"gmail.draft","input":{"body":"x"}}))
         .await;
     assert_eq!(draft["ok"], true, "{draft}");
-    for (args, code) in [
-        (
-            json!({"action":"gmail.modify","input":{"threadIds":["t"],"trash":true}}),
-            "tool_denied",
-        ),
-        (
-            json!({"action":"drive.share","input":{}}),
-            "invalid_arguments",
-        ),
-        (
-            json!({"action":"gmail.send","session":"s","input":{}}),
-            "invalid_arguments",
-        ),
+    for args in [
+        json!({"action":"gmail.modify","input":{"threadIds":["t"],"trash":true}}),
+        json!({"action":"gmail.modify","input":{"threadIds":["t"],"addLabels":["Trash"]}}),
+        json!({"action":"gmail.modify","input":{"threadIds":["t"],"trash":"yes"}}),
+        json!({"action":"drive.share","input":{}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"body":"x","from":"alias@example.invalid"}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"body":"x","to":"a@example.invalid"}}),
+        json!({"action":"gmail.draft","input":{"body":"x","raw":"..."}}),
+        json!({"action":"calendar.createEvent","idempotency_key":"k","input":{"summary":"s","start":"t","calendarId":"shared"}}),
+        json!({"action":"calendar.respond","idempotency_key":"k","input":{"eventId":"e","response":"maybe"}}),
+        json!({"action":"gmail.send","input":{"body":"x"}}),
     ] {
-        assert_eq!(f.mail.call(&args).await["error"]["code"], code, "{args}");
+        assert_eq!(
+            f.mail.call(&args).await["error"]["code"],
+            "invalid_arguments",
+            "{args}"
+        );
     }
     assert!(audit(&f).is_empty());
+    assert!(
+        f.mail.owner(&json!({"op":"pending"})).await["data"]["asks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
-async fn without_a_connection_reads_say_so_and_sends_still_need_the_owner() {
+async fn without_a_connection_nothing_runs() {
     let f = fixture(false);
     let read = f
         .mail
         .call(&json!({"action":"gmail.search","input":{"query":"x"}}))
         .await;
     assert_eq!(read["error"]["code"], "mail_not_connected", "{read}");
-    let out = f.mail.call(&send("cron", "k1")).await;
-    assert_eq!(out["error"]["code"], "needs_owner", "{out}");
-    f.windows.open("owner-chat", Duration::from_secs(60));
-    let out = f.mail.call(&send("owner-chat", "k2")).await;
+    let out = f.mail.call(&send("k1")).await;
     assert_eq!(out["error"]["code"], "mail_not_connected", "{out}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_owner_socket_believes_only_the_owner_uid() {
+    use std::os::unix::fs::MetadataExt;
+    let f = fixture(true);
+    let ask = f.mail.call(&send("k1")).await["data"]["ask"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner.sock");
+    let me = std::fs::metadata(dir.path()).unwrap().uid();
+    let relay = |words: String| {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || crate::owner::relay(&path, &words))
+    };
+    // Another uid's socket: this process (the "agent") is refused, and nothing runs.
+    let task = crate::owner::listen(&path, me.wrapping_add(1), f.mail.clone())
+        .await
+        .unwrap();
+    let reply = relay(format!("approve {ask}")).await.unwrap().unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    task.abort();
+    // This uid's: the ask is listed and approved.
+    let task = crate::owner::listen(&path, me, f.mail.clone())
+        .await
+        .unwrap();
+    let pending = relay("pending".into()).await.unwrap().unwrap();
+    assert_eq!(pending["data"]["asks"][0]["id"], ask.as_str(), "{pending}");
+    let done = relay(format!("approve {ask}")).await.unwrap().unwrap();
+    assert_eq!(done["ok"], true, "{done}");
+    task.abort();
 }
 
 #[test]

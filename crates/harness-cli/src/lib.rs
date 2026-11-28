@@ -141,8 +141,8 @@ enum Command {
         /// unix:PATH; the socket's file permissions decide who may call.
         #[arg(long)]
         bind: String,
-        /// The owner's login (user name or uid): only it may open owner windows, on
-        /// --owner-socket, for the `mail` tool's gated actions.
+        /// The owner's login (user name or uid): only it, on --owner-socket, may
+        /// approve the `mail` tool's asks (send, answer an invitation, book).
         #[arg(long, requires = "owner_socket")]
         owner: Option<String>,
         #[arg(long, requires = "owner")]
@@ -153,9 +153,8 @@ enum Command {
         #[command(subcommand)]
         action: MailCmd,
     },
-    /// The owner login's SSH forced command: relay `open SESSION [SECONDS]` or `close
-    /// SESSION` (from SSH_ORIGINAL_COMMAND, else the arguments) to `jh serve`'s owner
-    /// socket.
+    /// The owner login's SSH forced command: relay `pending`, `approve ID` or `discard
+    /// ID` (from SSH_ORIGINAL_COMMAND, else the arguments) to `jh serve`'s owner socket.
     Presence {
         #[arg(long)]
         socket: PathBuf,
@@ -207,9 +206,9 @@ enum Command {
         /// `jh service install-agents` makes).
         #[arg(long)]
         agents_socket: Option<String>,
-        /// The owner's login on the server (owner@server): the app opens an owner
-        /// window there for each chat turn you send, so the server's gated mail and
-        /// calendar actions run only when you asked in the chat.
+        /// The owner's login on the server (owner@server): the app shows the agent's
+        /// asks to send mail, answer invitations or book, and runs one only when you
+        /// approve it.
         #[arg(long)]
         owner: Option<String>,
     },
@@ -580,10 +579,15 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             let reply = job_harness_protocol::owner::relay(&socket, &words)
                 .map_err(|err| HarnessError::new("owner_refused", err.to_string()))?;
             if reply["ok"] != true {
-                let why = reply["error"].as_str().unwrap_or("refused").to_owned();
-                return Err(HarnessError::new("owner_refused", why).into());
+                let error = &reply["error"];
+                let code = error["code"].as_str().unwrap_or("owner_refused");
+                let why = error["message"]
+                    .as_str()
+                    .or(error.as_str())
+                    .unwrap_or("refused");
+                return Err(HarnessError::new(code, why).into());
             }
-            return Ok(Some(success(reply)));
+            return Ok(Some(success(reply["data"].clone())));
         }
         #[cfg(not(unix))]
         Command::Presence { .. } => anyhow::bail!("jh presence needs Unix sockets"),

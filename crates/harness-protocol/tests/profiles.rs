@@ -62,8 +62,7 @@ async fn remote_backend_applies_the_same_profile_through_jh_serve() {
     use job_harness_protocol::mcp::Backend;
     let temp = tempfile::tempdir().unwrap();
     workspace::initialize(temp.path()).unwrap();
-    let (app, _watcher) =
-        job_harness_protocol::remote::router(temp.path(), Default::default()).unwrap();
+    let (app, _watcher) = job_harness_protocol::remote::router(temp.path()).unwrap();
     let sockets = tempfile::tempdir().unwrap();
     let socket = sockets.path().join("serve.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();

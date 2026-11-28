@@ -218,9 +218,9 @@ ACP covers chat today.
 ## Mail and calendar the agent can only ask for
 
 An agent in remote mode can be given Gmail and Google Calendar without being able to
-send anything on its own. `jh serve` holds the credential and offers one tool, `mail`;
-outbound actions run only while **you** are in a chat turn with that agent, which the
-agent cannot fake, and every attempt is recorded in the ledger. It goes through
+send anything itself. `jh serve` holds the credential and offers one tool, `mail`. What
+reaches other people runs only when **you** approve that exact ask, through a login the
+agent cannot use, and every ask and outcome is recorded in the ledger. It goes through
 [Executor](https://executor.sh), which links your Google accounts; nothing changes on
 a server where mail is not connected.
 
@@ -236,22 +236,22 @@ ledger, the output or a log. `--dry-run` writes a connection that answers every 
 without calling anyone, to try the gate first.
 
 **Call it** from the agent: `jh call mail --input '{"action":ACTION,"input":{...}}'`.
-`input` is the action's Executor fields; the account is always the connected one.
+`input` is the action's Executor fields; the account is always the connected one, and an
+action that writes takes only its own fields (no `from` alias, no other calendar).
 
 | Actions | Runs |
 |---|---|
-| `gmail.search`, `gmail.readThread`, `gmail.readMessage`, `gmail.attachment`, `gmail.labels`, `gmail.draft`, `gmail.modify` (not `trash`), `calendar.agenda`, `calendar.calendars`, `calendar.freeBusy` | always |
-| `gmail.send`, `calendar.respond`, `calendar.createEvent` | only inside an owner window for the caller's chat session; need an `idempotency_key` |
+| `gmail.search`, `gmail.readThread`, `gmail.readMessage`, `gmail.attachment`, `gmail.labels`, `gmail.draft`, `gmail.modify` (no trash or spam), `calendar.agenda`, `calendar.calendars`, `calendar.freeBusy` | always |
+| `gmail.send`, `calendar.respond`, `calendar.createEvent` | never on the agent's call: kept as an ask for you; need an `idempotency_key` |
 
-Outside a window a send is saved as a draft instead and the answer is `needs_owner`
-with the draft; an invitation answer or new event is not done. A repeated
-`idempotency_key` returns the recorded outcome; one whose outcome was never recorded
-answers `outcome_unknown` and is not tried again.
+A gated call answers `needs_owner` with the ask's id and preview; a send is also saved as
+a draft. The same `idempotency_key` is the same ask (no second draft), and once you have
+answered it returns the recorded outcome. One whose outcome was never recorded answers
+`outcome_unknown` and is not tried again. At most 20 asks wait, for up to a day, in
+`jh serve`'s memory: a restart drops them (the drafts stay).
 
-**Owner windows.** The call names its chat session in `session`; `jh call` fills it in
-from `JOB_HARNESS_SESSION` or `HERMES_SESSION_ID` (Hermes sets it to the ACP session).
-Knowing a session id does not help: a window opens only through the owner socket,
-which believes one local user, checked with `SO_PEERCRED`:
+**Answering asks.** Only the owner socket can, and it believes one local user, checked
+with `SO_PEERCRED`:
 
 ```sh
 jh --root /srv/ledger serve --bind unix:/run/job-harness/ledger/serve.sock \
@@ -266,21 +266,20 @@ computer's key, with a forced command:
 restrict,from="YOUR.COMPUTER.IP",command="jh presence --socket /run/job-harness/ledger/owner.sock" ssh-ed25519 AAAA... you@laptop
 ```
 
+`jh presence` accepts `pending`, `approve ID` and `discard ID` and nothing else. Open the
+app with `jh open --ssh agent@server --owner owner@server`: when a chat turn ends it
+lists the asks through that login and shows the first as a card with exactly what will
+be sent; **Send** (or Answer, Create) runs it, Cancel discards it. Asks from cron jobs or
+phone chats wait for your next chat turn. The socket directory must let the owner user
+reach `owner.sock` (for example mode 0751), while `serve.sock` stays 0660.
+
 Never forward your SSH agent to the agent's login (`AllowAgentForwarding no` for it in
 `sshd_config`; the app passes `ForwardAgent=no`): with your agent, the agent's user could
 log in as the owner. `from=` stops that too.
 
-`jh presence` accepts `open SESSION [SECONDS]` and `close SESSION` and nothing else.
-Then open the app with `jh open --ssh agent@server --owner owner@server`: before each
-message you send it opens a window for that session (`open SESSION 900`) and closes it
-when the turn ends. Windows last at most 15 minutes and live in `jh serve`'s memory,
-so a restart closes them. Cron jobs, phone chats and anything else the agent runs
-never open one: they get drafts. The socket directory must let the owner user reach
-`owner.sock` (for example mode 0751), while `serve.sock` stays 0660.
-
-The audit is in the ledger's event log as tool `mail_gate` (`jh call list_events`):
-each refusal, and for each allowed action a `begun:` event before the call and its
-outcome after it, with recipients, subject or event, and session, but not the body.
+The audit is in the ledger's event log as tool `mail_gate` (`jh call list_events`): each
+ask with its full request, and for each approved one a `begun:` event before the call
+and its outcome after it (or `discarded`).
 
 ## Update
 

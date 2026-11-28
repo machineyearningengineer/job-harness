@@ -716,7 +716,7 @@ fn a_closed_stdout_ends_quietly() {
 /// chat session it is in, and gated mail runs only inside it.
 #[cfg(unix)]
 #[test]
-fn gated_mail_runs_only_inside_an_owner_window_for_its_session() {
+fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
     use std::os::unix::fs::MetadataExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");
@@ -729,7 +729,6 @@ fn gated_mail_runs_only_inside_an_owner_window_for_its_session() {
             .current_dir(temp.path())
             .args(args)
             .env("XDG_CONFIG_HOME", temp.path().join("server-config"))
-            .env_remove("HERMES_SESSION_ID")
             .env_remove("SSH_ORIGINAL_COMMAND");
         for (key, value) in env {
             command.env(key, value);
@@ -770,40 +769,40 @@ fn gated_mail_runs_only_inside_an_owner_window_for_its_session() {
     }
     let remote = format!("unix:{}", serve_sock.display());
     let send = r#"{"action":"gmail.send","idempotency_key":"k1","input":{"to":["a@example.invalid"],"body":"hi"}}"#;
-    let bot = |session: &str| {
+    let bot = || {
         jh(
             &["call", "mail", "--input", send],
-            &[
-                ("JOB_HARNESS_REMOTE_URL", &remote),
-                ("HERMES_SESSION_ID", session),
-            ],
+            &[("JOB_HARNESS_REMOTE_URL", &remote)],
         )
     };
-    // No owner present: drafted, not sent.
-    let refused = bot("acp-1");
-    assert_eq!(refused["error"]["code"], "needs_owner", "{refused}");
-    assert_eq!(
-        refused["data"]["drafted"]["path"],
-        "tools.google.gmail.draft"
-    );
-    // The owner's forced command opens a window for acp-1 only.
+    // The agent (a cron run, a chat, a terminal: all the same) only asks: drafted.
+    let asked = bot();
+    assert_eq!(asked["error"]["code"], "needs_owner", "{asked}");
+    assert_eq!(asked["data"]["drafted"]["path"], "tools.google.gmail.draft");
+    let ask = asked["data"]["ask"].as_str().unwrap().to_owned();
+    // The owner's forced command lists it with what it would send, and approves it.
     let owner = owner_sock.to_str().unwrap();
-    let opened = jh(
+    let pending = jh(
         &["presence", "--socket", owner],
-        &[("SSH_ORIGINAL_COMMAND", "open acp-1 60")],
+        &[("SSH_ORIGINAL_COMMAND", "pending")],
     );
-    assert_eq!(opened["ok"], true, "{opened}");
-    assert_eq!(bot("cron-7")["error"]["code"], "needs_owner");
-    let sent = bot("acp-1");
-    assert_eq!(sent["ok"], true, "{sent}");
-    assert_eq!(sent["data"]["result"]["path"], "tools.google.gmail.send");
-    let closed = jh(&["presence", "--socket", owner, "close", "acp-1"], &[]);
-    assert_eq!(closed["ok"], true, "{closed}");
+    let preview = pending["data"]["asks"][0]["preview"].as_str().unwrap();
+    assert!(preview.contains("To: a@example.invalid"), "{pending}");
     let evil = jh(
         &["presence", "--socket", owner],
-        &[("SSH_ORIGINAL_COMMAND", "open acp-1; sh")],
+        &[("SSH_ORIGINAL_COMMAND", &format!("approve {ask}; sh"))],
     );
     assert_eq!(evil["ok"], false, "{evil}");
+    let sent = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", &format!("approve {ask}"))],
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["data"]["result"]["path"], "tools.google.gmail.send");
+    // The agent's retry learns the outcome and sends nothing more.
+    assert_eq!(bot()["data"]["replayed"], true);
+    let again = jh(&["presence", "--socket", owner, "approve", &ask], &[]);
+    assert_eq!(again["error"]["code"], "not_found", "{again}");
     server.kill().unwrap();
     let _ = server.wait();
     // Every gated attempt is in the ledger.
@@ -818,12 +817,11 @@ fn gated_mail_runs_only_inside_an_owner_window_for_its_session() {
         .filter(|e| e["tool"] == "mail_gate")
         .map(|e| e["summary"].as_str().unwrap())
         .collect();
-    assert_eq!(summaries.len(), 4, "{summaries:?}");
-    assert_eq!(
+    assert_eq!(summaries.len(), 3, "{summaries:?}");
+    assert!(
         summaries
             .iter()
-            .filter(|s| s.starts_with("refused"))
-            .count(),
-        2
+            .any(|s| s.starts_with("asked: gmail.send To: a@example.invalid"))
     );
+    assert!(summaries.iter().any(|s| s.starts_with("done: gmail.send")));
 }

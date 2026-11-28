@@ -34,7 +34,7 @@ struct AppState {
     tx: broadcast::Sender<u64>,
     /// `user@hostname` of the serving process, so clients can say where they are connected.
     host: String,
-    /// The `mail` tool, gated by owner windows.
+    /// The `mail` tool; its gated actions wait for the owner.
     mail: Arc<crate::mail::Mail>,
 }
 
@@ -167,16 +167,18 @@ fn spawn_watcher(
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
-/// `windows` are the owner's open chat sessions, for the `mail` tool's gated actions.
-pub fn router(
-    root: &Path,
-    windows: crate::owner::Windows,
-) -> anyhow::Result<(Router, Option<RecommendedWatcher>)> {
+pub fn router(root: &Path) -> anyhow::Result<(Router, Option<RecommendedWatcher>)> {
+    let (app, watcher, _) = app(root)?;
+    Ok((app, watcher))
+}
+
+type App = (Router, Option<RecommendedWatcher>, Arc<crate::mail::Mail>);
+
+fn app(root: &Path) -> anyhow::Result<App> {
     let engine = Arc::new(Engine::open(root)?);
     let mail = Arc::new(crate::mail::Mail::new(
         crate::mail::config_path()?,
         engine.clone(),
-        windows,
     ));
     // Refuse to serve a ledger whose coordinator this binary cannot read.
     harness_core::state::load_for_read(engine.root())?;
@@ -188,7 +190,7 @@ pub fn router(
         revision,
         tx,
         host: server_host(),
-        mail,
+        mail: mail.clone(),
     };
     let app = Router::new()
         .route("/v1/health", get(health))
@@ -197,7 +199,7 @@ pub fn router(
         // Room for save_artifact's 5 MB as base64 JSON; the CLI takes the same 8 MiB.
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state);
-    Ok((app, watcher))
+    Ok((app, watcher, mail))
 }
 
 /// The owner's login and the socket only it is believed on (see [`crate::owner`]).
@@ -231,10 +233,9 @@ pub fn bind_unix(path: &Path, mode: u32) -> anyhow::Result<tokio::net::UnixListe
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
         std::fs::remove_file(path)?;
     }
-    // The umask is process-wide: it keeps the owner's bits, so files other threads make
-    // meanwhile only lose group or other access.
-    let mask = 0o777 & !(mode | 0o700);
-    let old = unsafe { libc::umask(mask as libc::mode_t) };
+    // Made owner-only, then opened to `mode`. The umask is process-wide and keeps the
+    // owner's bits, so files other threads make meanwhile only lose group or other access.
+    let old = unsafe { libc::umask(0o077) };
     let bound = tokio::net::UnixListener::bind(path);
     unsafe { libc::umask(old) };
     let listener =
@@ -247,18 +248,17 @@ pub fn bind_unix(path: &Path, mode: u32) -> anyhow::Result<tokio::net::UnixListe
 /// else may. The directory (made by the service manager) decides who can reach it.
 #[cfg(unix)]
 async fn serve_unix(root: &Path, path: &Path, owner: Option<Owner>) -> anyhow::Result<()> {
-    let windows = crate::owner::Windows::default();
-    let (app, _watcher) = router(root, windows.clone())?;
+    let (app, _watcher, mail) = app(root)?;
     let listener = bind_unix(path, 0o660)?;
     let _owner = match owner {
         Some(owner) => {
             let uid = crate::owner::uid_of(&owner.user)?;
             eprintln!(
-                "owner windows for {} (uid {uid}) on unix:{}",
+                "mail asks answered by {} (uid {uid}) on unix:{}",
                 owner.user,
                 owner.socket.display()
             );
-            Some(crate::owner::listen(&owner.socket, uid, windows).await?)
+            Some(crate::owner::listen(&owner.socket, uid, mail).await?)
         }
         None => None,
     };
@@ -303,7 +303,6 @@ impl Client {
     /// The server's envelope. Without one, a 4xx is the request's fault and is not
     /// retried; anything else is `remote_unavailable`.
     pub async fn call(&self, tool: &str, arguments: &Value) -> Value {
-        let arguments = with_session(tool, arguments, |name| std::env::var(name).ok());
         let response = self
             .http
             .post("http://localhost/v1/call")
@@ -325,21 +324,6 @@ impl Client {
             Err(err) => unavailable(&format!("Cannot reach {}: {err}", self.endpoint)),
         }
     }
-}
-
-/// A `mail` call names the chat session it runs in: the caller's, unless it says.
-/// Agents export it to their commands (`HERMES_SESSION_ID` for Hermes over ACP).
-fn with_session(tool: &str, arguments: &Value, env: impl Fn(&str) -> Option<String>) -> Value {
-    let mut arguments = arguments.clone();
-    if tool == "mail"
-        && arguments.get("session").is_none()
-        && let Some(session) = ["JOB_HARNESS_SESSION", "HERMES_SESSION_ID"]
-            .into_iter()
-            .find_map(|name| env(name).filter(|value| !value.is_empty()))
-    {
-        arguments["session"] = json!(session);
-    }
-    arguments
 }
 
 fn rejected(status: reqwest::StatusCode) -> Value {
@@ -367,7 +351,7 @@ mod tests {
     async fn health_names_the_ledger_and_its_host() {
         let dir = tempfile::tempdir().unwrap();
         harness_core::workspace::initialize(dir.path()).unwrap();
-        let (app, _w) = router(dir.path(), Default::default()).unwrap();
+        let (app, _w) = router(dir.path()).unwrap();
         let ok_health = app
             .oneshot(
                 Request::builder()
@@ -384,24 +368,6 @@ mod tests {
         assert_eq!(health["name"], name);
         let host = health["host"].as_str().unwrap();
         assert!(host.contains('@') && !host.ends_with('@'), "{host}");
-    }
-
-    #[test]
-    fn mail_calls_carry_the_callers_chat_session() {
-        let env = |name: &str| (name == "HERMES_SESSION_ID").then(|| "acp-1".to_owned());
-        assert_eq!(with_session("mail", &json!({}), env)["session"], "acp-1");
-        let given = json!({"session":"mine"});
-        assert_eq!(with_session("mail", &given, env)["session"], "mine");
-        assert!(
-            with_session("bootstrap", &json!({}), env)
-                .get("session")
-                .is_none()
-        );
-        assert!(
-            with_session("mail", &json!({}), |_| None)
-                .get("session")
-                .is_none()
-        );
     }
 
     #[tokio::test]
