@@ -39,7 +39,8 @@ const PROVIDERS: &[&str] = &[
 ];
 /// Words that hold an action back, whatever else the message says.
 const HOLD: &[&str] = &[
-    "dont", "don't", "not", "never", "wait", "hold", "later", "draft", "without", "unless",
+    "dont", "not", "no", "never", "wait", "hold", "later", "draft", "without", "unless", "should",
+    "whether", "if", "shall", "would",
 ];
 
 /// Event-title words too common to tell one invitation from another.
@@ -80,6 +81,7 @@ const NOUN_BEFORE: &[&str] = &[
 /// The message's words, lower case.
 pub fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
+        .replace('’', "'")
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
         .map(str::to_owned)
@@ -88,7 +90,11 @@ pub fn words(text: &str) -> Vec<String> {
 
 /// Whether the message asks for this kind of action, plainly.
 pub fn intent(action: &str, response: &str, words: &[String]) -> Result<(), String> {
-    if let Some(word) = words.iter().find(|w| HOLD.contains(&w.as_str())) {
+    // Any "n't" too: don't, shouldn't, isn't.
+    if let Some(word) = words
+        .iter()
+        .find(|w| HOLD.contains(&w.as_str()) || w.ends_with("n't"))
+    {
         return Err(format!("your message says \"{word}\""));
     }
     let (asked, what): (&[&str], &str) = match (action, response) {
@@ -117,10 +123,16 @@ pub fn address(who: &str) -> String {
         .to_lowercase()
 }
 
-/// Whether the message names this exact address.
+/// Whether the message names this exact address, as a whole: "bob@x.com" does not name
+/// "ob@x.com" or "bob@x.com.evil.example".
 pub fn names_address(text: &str, who: &str) -> bool {
     let address = address(who);
-    !address.is_empty() && text.to_lowercase().contains(&address)
+    let part = |c: char| c.is_alphanumeric() || "@.+-_%'".contains(c);
+    !address.is_empty()
+        && text
+            .to_lowercase()
+            .split(|c: char| !part(c))
+            .any(|word| word.trim_end_matches(['.', '\'']) == address)
 }
 
 /// Whether the message names this person: their address, a word of their name, or
@@ -160,6 +172,10 @@ mod tests {
         assert!(!ok("summarise my unread mail"));
         assert!(!ok("don't send it yet"));
         assert!(!ok("draft a reply to Jane"));
+        assert!(!ok("should I email jane@acme.com?"));
+        assert!(!ok("no need to send jane@acme.com anything"));
+        assert!(!ok("you shouldn't send that"));
+        assert!(!ok("you shouldn’t send that"));
         assert!(!ok("what does the email from jane@acme.com say"));
         assert!(!ok("summarise her reply"));
         assert!(ok("email jane@acme.com saying hi"));
@@ -195,6 +211,12 @@ mod tests {
         let w = words(text);
         assert!(names_address(text, "Bob <BOB@example.com>"));
         assert!(!names_address(text, "eve@example.com"));
+        assert!(!names_address(text, "ob@example.com"));
+        assert!(!names_address(
+            "cc bob@example.com.evil.example",
+            "bob@example.com"
+        ));
+        assert!(names_address("email bob@example.com.", "bob@example.com"));
         assert!(names_person(text, &w, "Jane Doe <jd@x.example>"));
         assert!(names_person(text, &w, "Recruiting <talent@acme.com>"));
         // A mail provider's domain names nobody.

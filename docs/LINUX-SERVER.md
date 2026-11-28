@@ -254,9 +254,9 @@ minutes and not used for anything else yet:
 - asks for it in words: send, reply, respond or email (not as a noun: "the email from
   Jane" asks for nothing); accept, rsvp or confirm; decline; maybe; book, schedule,
   create, invite or add;
-- has no word holding it back: don't, not, never, wait, hold, later, draft, without,
-  unless;
-- names everyone it reaches: each recipient, cc, bcc and attendee by full address; a
+- has no word holding it back or making it a question: not, no, never, any "n't",
+  wait, hold, later, draft, without, unless, should, shall, would, whether, if;
+- names everyone it reaches: each recipient, cc, bcc and attendee by its whole address; a
   reply's sender may instead be named by name or company; an invitation by its
   organizer or a word of its title.
 
