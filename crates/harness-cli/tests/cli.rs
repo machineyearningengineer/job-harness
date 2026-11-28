@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 fn run(root: &Path, args: &[&str]) -> Output {
@@ -694,4 +694,20 @@ fn configure_remote_takes_only_a_socket() {
             .contains("unix:PATH"),
         "{refused}"
     );
+}
+
+#[test]
+fn a_closed_stdout_ends_quietly() {
+    // More output than a pipe holds, to a reader that has already gone.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_job-harness"))
+        .arg("schemas")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?} {stderr}", out.status);
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }

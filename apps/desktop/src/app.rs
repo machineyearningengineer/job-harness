@@ -406,6 +406,7 @@ impl JobHarnessApp {
                 .cloned()
                 .unwrap_or(AgentRuntime::Unconfigured)
         });
+        agent_opts.fast_mode = saved.fast_mode.get(&target.key()) == Some(&true);
         if let Some(cfg_fast) = runtime.read_configured_fast_mode() {
             agent_opts.fast_mode = cfg_fast;
         }
@@ -785,6 +786,7 @@ impl JobHarnessApp {
             drawer_width: Some(self.drawer_width.round() as u32),
             agent_kind: Some(self.runtime.kind().to_owned()),
             agent: self.agent_opts.clone(),
+            fast_mode: [(self.client.target.key(), self.agent_opts.fast_mode)].into(),
             last_seen_activity_at: self.last_seen_activity_at.clone(),
         }
     }
@@ -3808,7 +3810,10 @@ impl JobHarnessApp {
     }
 
     fn health_color(&self) -> gpui::Rgba {
-        if !self.snapshot.healthy {
+        // Grey until the first read: an empty board is not yet known to be healthy.
+        if self.loading {
+            theme::text_muted()
+        } else if !self.snapshot.healthy {
             theme::rose_text()
         } else if !self.runtime.is_ready() || self.snapshot.unfinished_runs > 0 {
             theme::amber_accent()
@@ -4323,14 +4328,19 @@ impl JobHarnessApp {
             )
     }
 
+    /// The current model's short name: its preset label, or its id without a `provider:` prefix.
     fn active_model_badge(&self) -> String {
-        if let Some(m) = self.agent_opts.model.as_deref().filter(|s| !s.is_empty()) {
-            return truncate_end(m, 18);
-        }
-        if let Some(def) = self.runtime.default_model() {
-            return truncate_end(&def, 18);
-        }
-        "default".into()
+        let presets = self.runtime.model_presets();
+        let Some(model) = (self.agent_opts.model.clone().filter(|s| !s.is_empty()))
+            .or_else(|| presets.first().and_then(|p| p.model.clone()))
+        else {
+            return "default".into();
+        };
+        presets
+            .into_iter()
+            .find(|p| p.model.as_deref() == Some(&model))
+            .map(|p| p.label)
+            .unwrap_or_else(|| model.rsplit(':').next().unwrap_or(&model).to_owned())
     }
 
     fn apply_model_draft(&mut self, cx: &mut Context<Self>) {
@@ -4594,7 +4604,14 @@ impl JobHarnessApp {
     fn render_chat_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let input_active = self.active_input == ActiveInput::Chat;
         let agent_pop_open = self.active_popover == ActivePopover::Agent;
-        let model_badge = self.active_model_badge();
+        // Room left beside the agent name and the header icons, at about 7.5 px a character:
+        // GPUI clips a shrunk flex child's text without its ellipsis, so cut it here.
+        let badge_chars = if self.chat_fullscreen {
+            40
+        } else {
+            ((self.chat_width - 195.0) / 7.5).clamp(6.0, 40.0) as usize
+        };
+        let model_badge = truncate_end(&self.active_model_badge(), badge_chars);
         let placeholder = if self.streaming {
             "Send a follow-up…".to_owned()
         } else if let Some((company, _)) = &self.attached_role {
@@ -4713,10 +4730,17 @@ impl JobHarnessApp {
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .overflow_hidden()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_muted())
-                                            .child(format!("{model_badge} ▾")),
+                                            .child(model_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("▾"),
                                     ),
                             )
                             .when(self.runtime.supports_fast_mode(&self.agent_opts), |r| {
@@ -6965,12 +6989,13 @@ impl JobHarnessApp {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
+                                                .truncate()
                                                 .text_color(if is_selected {
                                                     theme::text_primary()
                                                 } else {
                                                     theme::text_secondary()
                                                 })
-                                                .child(truncate_end(&preset.label, 30)),
+                                                .child(preset.label.clone()),
                                         )
                                         .child(
                                             div()

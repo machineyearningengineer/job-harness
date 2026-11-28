@@ -456,7 +456,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             if json {
                 return Ok(Some(success(data)));
             }
-            print!("{}", onboarding::text(&data));
+            emit(&onboarding::text(&data));
             return Ok(None);
         }
         Command::Setup {
@@ -472,7 +472,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             if json {
                 return Ok(Some(success(data)));
             }
-            print!("{}", onboarding::text(&data));
+            emit(&onboarding::text(&data));
             return Ok(None);
         }
         Command::Document {
@@ -571,10 +571,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             if json || snapshot["ok"] != true {
                 return Ok(Some(snapshot));
             }
-            print!(
-                "{}",
-                job_harness_core::presentation::status_text(&snapshot)?
-            );
+            emit(&job_harness_core::presentation::status_text(&snapshot)?);
             return Ok(None);
         }
         Command::Source { action } => presentation::source(&root, action)?,
@@ -910,6 +907,19 @@ fn read_secret_line(hidden: bool) -> anyhow::Result<String> {
     Ok(line.trim_end_matches(&['\r', '\n'][..]).to_owned())
 }
 
+/// Writes to stdout. A reader that has gone (`jh status --json | head -c 0`) is not an error.
+fn emit(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("job-harness: cannot write output: {err}");
+            std::process::exit(1);
+        }
+        _ => {}
+    }
+}
+
 pub async fn run() {
     let cli = Cli::parse();
     let protocol = matches!(&cli.command, Command::Mcp { .. });
@@ -921,7 +931,7 @@ pub async fn run() {
     if protocol {
         eprintln!("{result}");
     } else {
-        println!("{result}");
+        emit(&format!("{result}\n"));
     }
     if result.get("ok") == Some(&Value::Bool(false)) {
         std::process::exit(1);

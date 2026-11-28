@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1 — Desktop chat fixes
+
+- **Fast mode per workspace:** the desktop app remembers fast mode for each workspace (its folder, or the server it reaches over SSH) instead of once for every window, so turning it on for one workspace no longer opens the next with it on. An existing global setting is ignored.
+- **Readable model names:** agents name models "Provider · model", so the model list showed the same truncated provider on every row. Rows now lead with the model, the provider muted beside it. The chat header shows the current model's short name on one line, shortened with an ellipsis to fit even the narrowest panel, instead of wrapping into the icons.
+- **Ledger health dot:** grey until the board's first read, rather than green over an empty board.
+- **Evidence errors say what evidence takes:** a note passed as `evidence` (to `finish_run` and the other tools that check it) is refused with "Evidence lists workspace file paths or http(s) URLs; put notes in the summary." An agent that got only the path error left its run open, which kept the ledger health red.
+- **`jh` ends quietly when its reader goes away:** `jh status --json | head -c 1` no longer panics with "failed printing to stdout: Broken pipe".
+
 ## 0.5.0 — A server over SSH, chat that survives disconnects
 
 - **Unix socket only:** `jh serve --bind unix:PATH` is the only way to serve a ledger; its file permissions decide who may call. The TCP listener, the bearer token (`JOB_HARNESS_SERVE_TOKEN`, `JOB_HARNESS_SERVE_TOKEN_FILE`), `jh configure --token-file` and the desktop's `--token-file` are gone. `jh service install` serves `$XDG_RUNTIME_DIR/job-harness/serve.sock`. **Breaking:** re-run `jh service install`, and `jh configure --remote unix:PATH` for agents in remote mode.

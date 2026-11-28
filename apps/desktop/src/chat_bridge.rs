@@ -86,6 +86,8 @@ pub struct AgentOptions {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub reasoning: Option<String>,
+    /// Saved per workspace in `UiState::fast_mode`, not here, so windows do not share it.
+    #[serde(skip)]
     pub fast_mode: bool,
     /// When true on macOS, spawns `caffeinate -di -w <pid>` only for the duration of an active turn.
     pub keep_awake: bool,
@@ -627,14 +629,6 @@ impl AgentRuntime {
                 .collect(),
             Self::Unconfigured => Vec::new(),
         }
-    }
-
-    /// The model the runtime uses when no override is set (if discoverable).
-    pub fn default_model(&self) -> Option<String> {
-        self.model_presets()
-            .into_iter()
-            .next()
-            .and_then(|p| p.model)
     }
 
     pub fn label(&self) -> String {
