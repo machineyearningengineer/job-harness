@@ -257,14 +257,7 @@ pub fn model_presets() -> Vec<ModelPreset> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|choice| {
-                Some(ModelPreset {
-                    label: choice["name"].as_str()?.to_owned(),
-                    model: Some(choice["value"].as_str()?.to_owned()),
-                    provider: None,
-                    provider_label: None,
-                })
-            })
+            .filter_map(|choice| preset(choice["name"].as_str()?, choice["value"].as_str()?))
             .collect();
         // The agent's current model first: the app treats the first as the default.
         let current = option["currentValue"].as_str();
@@ -272,6 +265,20 @@ pub fn model_presets() -> Vec<ModelPreset> {
             presets[..=at].rotate_right(1);
         }
         presets
+    })
+}
+
+/// A model choice. Agents often name it "Provider · model": the model leads, the provider follows.
+fn preset(name: &str, value: &str) -> Option<ModelPreset> {
+    let (provider, model) = match name.rsplit_once(" · ") {
+        Some((provider, model)) => (Some(provider.trim().to_owned()), model.trim()),
+        None => (None, name.trim()),
+    };
+    Some(ModelPreset {
+        label: model.to_owned(),
+        model: Some(value.to_owned()),
+        provider: None,
+        provider_label: provider,
     })
 }
 
@@ -639,6 +646,16 @@ mod tests {
         assert_eq!(events(&end), [StreamEvent::Usage { total_tokens: 12 }]);
         let failed = json!({"end":{"error":{"message":"boom"}}});
         assert_eq!(events(&failed), [StreamEvent::Error("boom".into())]);
+    }
+
+    #[test]
+    fn model_choices_lead_with_the_model_name() {
+        let p = preset("Some Subscription · model-a", "prov:model-a").unwrap();
+        assert_eq!(p.label, "model-a");
+        assert_eq!(p.provider_label.as_deref(), Some("Some Subscription"));
+        assert_eq!(p.model.as_deref(), Some("prov:model-a"));
+        let p = preset("local-model", "custom:x:local-model").unwrap();
+        assert_eq!((p.label.as_str(), p.provider_label), ("local-model", None));
     }
 
     #[test]

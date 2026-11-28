@@ -631,14 +631,6 @@ impl AgentRuntime {
         }
     }
 
-    /// The model the runtime uses when no override is set (if discoverable).
-    pub fn default_model(&self) -> Option<String> {
-        self.model_presets()
-            .into_iter()
-            .next()
-            .and_then(|p| p.model)
-    }
-
     pub fn label(&self) -> String {
         match self {
             Self::Hermes { profile, .. } => {

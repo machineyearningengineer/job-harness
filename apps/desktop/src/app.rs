@@ -4325,14 +4325,19 @@ impl JobHarnessApp {
             )
     }
 
+    /// The current model's short name: its preset label, or its id without a `provider:` prefix.
     fn active_model_badge(&self) -> String {
-        if let Some(m) = self.agent_opts.model.as_deref().filter(|s| !s.is_empty()) {
-            return truncate_end(m, 18);
-        }
-        if let Some(def) = self.runtime.default_model() {
-            return truncate_end(&def, 18);
-        }
-        "default".into()
+        let presets = self.runtime.model_presets();
+        let Some(model) = (self.agent_opts.model.clone().filter(|s| !s.is_empty()))
+            .or_else(|| presets.first().and_then(|p| p.model.clone()))
+        else {
+            return "default".into();
+        };
+        presets
+            .into_iter()
+            .find(|p| p.model.as_deref() == Some(&model))
+            .map(|p| p.label)
+            .unwrap_or_else(|| model.rsplit(':').next().unwrap_or(&model).to_owned())
     }
 
     fn apply_model_draft(&mut self, cx: &mut Context<Self>) {
@@ -4715,10 +4720,17 @@ impl JobHarnessApp {
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .overflow_hidden()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_muted())
-                                            .child(format!("{model_badge} ▾")),
+                                            .child(model_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("▾"),
                                     ),
                             )
                             .when(self.runtime.supports_fast_mode(&self.agent_opts), |r| {
@@ -6967,12 +6979,13 @@ impl JobHarnessApp {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
+                                                .truncate()
                                                 .text_color(if is_selected {
                                                     theme::text_primary()
                                                 } else {
                                                     theme::text_secondary()
                                                 })
-                                                .child(truncate_end(&preset.label, 30)),
+                                                .child(preset.label.clone()),
                                         )
                                         .child(
                                             div()
