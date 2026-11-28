@@ -2249,6 +2249,18 @@ fn external_actions_are_recorded_once_and_listed() {
         Some(result)
     );
     assert_eq!(h.recorded_external("mail_gate", "mail:none").unwrap(), None);
+    // Nor is a key recorded for another request.
+    assert_eq!(
+        h.record_external(
+            "mail_gate",
+            "mail:k1",
+            &json!({"action":"other"}),
+            &json!({})
+        )
+        .unwrap_err()
+        .code,
+        "idempotency_conflict"
+    );
     // A key another tool recorded is never taken as this tool's outcome.
     assert_eq!(
         h.record_external("other", "mail:k1", &request, &json!({}))

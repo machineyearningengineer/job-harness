@@ -248,8 +248,9 @@ A gated call answers `needs_owner` with the ask's id and preview; a send is also
 a draft. A send names everyone it reaches (`to`, `cc`, `bcc`; a reply too, and no
 `replyAll`), and an invitation answer is shown with the event as your calendar has it. The same `idempotency_key` is the same ask (no second draft), and once you have
 answered it returns the recorded outcome. One whose outcome was never recorded answers
-`outcome_unknown` and is not tried again. At most 20 asks wait, for up to a day, in
-`jh serve`'s memory: a restart drops them (the drafts stay).
+`outcome_unknown` and is not tried again. Asking, approving and discarding run one at a
+time. At most 20 asks wait, for an hour, in `jh serve`'s memory: a restart or the hour
+drops them (a send's draft stays in Gmail).
 
 **Answering asks.** Only the owner socket can, and it believes one local user, checked
 with `SO_PEERCRED`:
@@ -259,6 +260,8 @@ jh --root /srv/ledger serve --bind unix:/run/job-harness/ledger/serve.sock \
   --owner owner --owner-socket /run/job-harness/ledger/owner.sock
 ```
 
+When `jh serve` is in the owner user's group (systemd `SupplementaryGroups=owner`),
+`owner.sock` is 0660 in that group, so nobody else can even connect; otherwise it is 0666.
 Give that user (`owner`, not the agent's) a shell, no password and only your own
 computer's key, with a forced command:
 
@@ -269,10 +272,12 @@ restrict,from="YOUR.COMPUTER.IP",command="jh presence --socket /run/job-harness/
 
 `jh presence` accepts `pending`, `approve ID` and `discard ID` and nothing else. Open the
 app with `jh open --ssh agent@server --owner owner@server`: when a chat turn ends it
-lists the asks through that login and shows the first as a card with exactly what will
-be sent; **Send** (or Answer, Create) runs it, Cancel discards it. Asks from cron jobs or
-phone chats wait for your next chat turn. The socket directory must let the owner user
-reach `owner.sock` (for example mode 0751), while `serve.sock` stays 0660.
+lists the asks through that login and shows the newest in its own card, recipients and
+subject first and the body below, exactly as it will be sent; **Send** (or Answer,
+Create) runs it, Discard drops it, and the next one follows. The agent's own permission
+prompts cannot replace or close that card. Asks from cron jobs or phone chats show after
+your next chat turn. The socket directory must let the owner user reach `owner.sock`
+(for example mode 0751), while `serve.sock` stays 0660.
 
 Never forward your SSH agent to the agent's login (`AllowAgentForwarding no` for it in
 `sshd_config`; the app passes `ForwardAgent=no`): with your agent, the agent's user could
@@ -280,7 +285,8 @@ log in as the owner. `from=` stops that too.
 
 The audit is in the ledger's event log as tool `mail_gate` (`jh call list_events`): each
 ask with its full request, and for each approved one a `begun:` event before the call
-and its outcome after it (or `discarded`).
+and its outcome after it (or `discarded`); drafts and mailbox changes the agent makes
+itself are recorded too.
 
 ## Update
 

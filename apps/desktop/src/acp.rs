@@ -330,9 +330,6 @@ pub fn respond(request: &str, option: Option<&str>) {
     let Ok(request) = serde_json::from_str::<Value>(request) else {
         return;
     };
-    if let Some(id) = request["mail"].as_str() {
-        return answer_ask(id, option == Some("approve"));
-    }
     let outcome = match option {
         Some(id) => json!({"outcome":"selected","optionId":id}),
         None => json!({"outcome":"cancelled"}),
@@ -500,8 +497,6 @@ pub fn stream_turn(
     {
         set_option(&agent, &session, id, model)?;
     }
-    // When the turn ends, however it ends: what the agent asked the owner to approve.
-    let _asks = Asks(tx);
     let mut feed = Feed::attach(&agent, &session, None)?;
     // The host runs the prompt; its end arrives on the feed, even after a reconnect,
     // named with this turn so a cancelled turn's late end is not taken for this one's.
@@ -564,54 +559,45 @@ fn of_turn(event: &Value, turn: &Value) -> bool {
     event.get("end").is_none() || event["turn"].is_null() || event["turn"] == *turn
 }
 
-/// Shows the first of the server's mail and calendar asks as a permission card when
-/// dropped. The card's text comes from the server through the owner's login, never
-/// from the agent, so what you approve is exactly what is sent.
-struct Asks<'a>(&'a Sender<StreamEvent>);
+/// A mail or calendar ask waiting on the server, as its owner login lists it.
+pub struct MailAsk {
+    pub id: String,
+    /// The button: Send, Answer or Create.
+    pub verb: &'static str,
+    /// What it will send, from the server.
+    pub preview: String,
+    pub age_seconds: u64,
+    /// How many others wait behind it.
+    pub more: usize,
+}
 
-impl Drop for Asks<'_> {
-    fn drop(&mut self) {
-        let Some(Ok(pending)) = crate::ssh::tunnel().and_then(|tunnel| tunnel.owner("pending"))
-        else {
-            return;
-        };
-        let asks = pending["asks"].as_array().cloned().unwrap_or_default();
-        let Some(ask) = asks.first() else {
-            return;
-        };
-        let verb = match ask["action"].as_str() {
+/// The newest ask waiting for you, through your own login (`--owner`), never through
+/// the agent's connection. `None` without `--owner` or when nothing waits.
+pub fn next_ask() -> Option<MailAsk> {
+    let pending = crate::ssh::tunnel()?.owner("pending")?.ok()?;
+    let asks = pending["asks"].as_array()?;
+    let ask = asks.first()?;
+    Some(MailAsk {
+        id: ask["id"].as_str()?.to_owned(),
+        verb: match ask["action"].as_str() {
             Some("gmail.send") => "Send",
             Some("calendar.respond") => "Answer",
             _ => "Create",
-        };
-        let more = match asks.len() {
-            1 => String::new(),
-            n => format!("\n\n({} more after this one.)", n - 1),
-        };
-        let _ = self.0.send(StreamEvent::Permission {
-            request: json!({"mail": ask["id"]}).to_string(),
-            title: format!(
-                "{}{more}\n\nCancel discards it (a send stays in Gmail as a draft).",
-                ask["preview"].as_str().unwrap_or_default()
-            ),
-            options: vec![("approve".into(), verb.into())],
-        });
-    }
+        },
+        preview: ask["preview"].as_str().unwrap_or_default().to_owned(),
+        age_seconds: ask["asked_seconds_ago"].as_u64().unwrap_or_default(),
+        more: asks.len() - 1,
+    })
 }
 
-/// Approve or discard one ask, as the owner, and say how it went.
-fn answer_ask(id: &str, approve: bool) {
-    let Some(tunnel) = crate::ssh::tunnel() else {
-        return;
-    };
+/// Approve (run) or discard one ask, as the owner.
+pub fn answer_ask(id: &str, approve: bool) -> Result<(), String> {
+    let tunnel = crate::ssh::tunnel().ok_or("Not connected to a server")?;
     let words = format!("{} {id}", if approve { "approve" } else { "discard" });
-    let (title, body) = match tunnel.owner(&words) {
-        Some(Ok(_)) if approve => ("Done", "Job Harness ran what you approved.".to_owned()),
-        Some(Ok(_)) => ("Discarded", "Nothing was sent.".to_owned()),
-        Some(Err(err)) => ("Not done", err),
-        None => return,
-    };
-    crate::macos_notify::send(&format!("ask-{id}"), title, "", &body, None);
+    tunnel
+        .owner(&words)
+        .ok_or("This window has no owner login (--owner)")?
+        .map(|_| ())
 }
 
 fn text_of(content: &Value) -> String {

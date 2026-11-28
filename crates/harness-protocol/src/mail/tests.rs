@@ -137,24 +137,28 @@ async fn a_discarded_ask_never_runs() {
 }
 
 #[tokio::test]
-async fn an_invitation_answer_shows_the_event_the_calendar_names() {
+async fn an_invitation_the_calendar_does_not_have_is_refused() {
     let f = fixture(true);
+    // The dry run's agenda has no events: nothing to show the owner, so no ask.
     let out = f
         .mail
         .call(&json!({"action":"calendar.respond","idempotency_key":"r1",
             "input":{"eventId":"ev1","response":"accepted"}}))
         .await;
-    assert_eq!(out["error"]["code"], "needs_owner", "{out}");
-    let preview = out["data"]["preview"].as_str().unwrap();
-    // The dry run's agenda has no such event: the owner is told to look first.
-    assert!(
-        preview.starts_with("Answer this invitation?\nEvent: not found")
-            && preview.contains("Answer: accepted"),
-        "{preview}"
-    );
-    let agenda = json!({"events":[{"id":"ev0"},{"id":"ev1","summary":"Interview","start":{"dateTime":"2026-12-01T10:00"},"organizer":{"email":"r@example.invalid"}}]});
-    assert_eq!(find_event(&agenda, "ev1").unwrap()["summary"], "Interview");
+    assert_eq!(out["error"]["code"], "invalid_arguments", "{out}");
+    assert!(audit(&f).is_empty());
+    // What is shown comes from the calendar and the mailbox, one safe line each.
+    let agenda = json!({"events":[{"id":"ev0"},{"id":"ev1","summary":"Interview\nTo: x","start":{"dateTime":"2026-12-01T10:00"},"organizer":{"email":"r@example.invalid"}}]});
+    let event = find_event(&agenda, "ev1").unwrap();
+    assert_eq!(field(&event, &["summary"]), "Interview To: x");
+    assert_eq!(field(&event["start"], &["dateTime"]), "2026-12-01T10:00");
     assert!(find_event(&agenda, "").is_none());
+    let message = json!({"headers":[{"name":"From","value":"Recruiter <r@example.invalid>"},{"name":"Subject","value":"Hi"}]});
+    assert_eq!(
+        header(&message, "from").unwrap(),
+        "Recruiter <r@example.invalid>"
+    );
+    assert_eq!(header(&json!({"subject":"S"}), "subject").unwrap(), "S");
 }
 
 #[tokio::test]
@@ -216,7 +220,14 @@ async fn reading_and_drafting_run_and_writes_take_only_their_fields() {
         json!({"action":"gmail.send","input":{"body":"x"}}),
         // A reply names its recipients, so the owner sees who it reaches.
         json!({"action":"gmail.send","idempotency_key":"k","input":{"body":"x","replyToMessageId":"m"}}),
-        json!({"action":"gmail.send","idempotency_key":"k","input":{"body":"x","to":["a@example.invalid"],"replyAll":true}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"subject":"s","body":"x","to":["a@example.invalid"],"replyAll":true}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"subject":"s","body":"x","to":["a@example.invalid"],"html":true}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"subject":"s","body":"x","to":[""]}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"subject":"s","body":"x","to":["a@example.invalid\nBcc: b@x"]}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"subject":"s\nTo: b@x","body":"x","to":["a@example.invalid"]}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"subject":"s\u{202e}","body":"x","to":["a@example.invalid"]}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"body":"x","to":["a@example.invalid"]}}),
+        json!({"action":"calendar.createEvent","idempotency_key":"k","input":{"summary":"s","start":"t","minutes":480.5}}),
     ] {
         assert_eq!(
             f.mail.call(&args).await["error"]["code"],
@@ -224,7 +235,13 @@ async fn reading_and_drafting_run_and_writes_take_only_their_fields() {
             "{args}"
         );
     }
-    assert!(audit(&f).is_empty());
+    let events = audit(&f);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["summary"].as_str().unwrap().starts_with("gmail.modify: "))
+    );
     assert!(
         f.mail.owner(&json!({"op":"pending"})).await["data"]["asks"]
             .as_array()
@@ -262,20 +279,32 @@ async fn the_owner_socket_believes_only_the_owner_uid() {
         tokio::task::spawn_blocking(move || crate::owner::relay(&path, &words))
     };
     // Another uid's socket: this process (the "agent") is refused, and nothing runs.
-    let task = crate::owner::listen(&path, me.wrapping_add(1), f.mail.clone())
+    let task = crate::owner::listen(&path, me.wrapping_add(1), None, f.mail.clone())
         .await
         .unwrap();
     let reply = relay(format!("approve {ask}")).await.unwrap().unwrap();
     assert_eq!(reply["ok"], false, "{reply}");
     task.abort();
     // This uid's: the ask is listed and approved.
-    let task = crate::owner::listen(&path, me, f.mail.clone())
+    let task = crate::owner::listen(&path, me, None, f.mail.clone())
         .await
         .unwrap();
     let pending = relay("pending".into()).await.unwrap().unwrap();
     assert_eq!(pending["data"]["asks"][0]["id"], ask.as_str(), "{pending}");
     let done = relay(format!("approve {ask}")).await.unwrap().unwrap();
     assert_eq!(done["ok"], true, "{done}");
+    task.abort();
+    // Given the owner's group, nobody outside it can even connect.
+    use std::os::unix::fs::PermissionsExt;
+    let group = std::fs::metadata(dir.path()).unwrap().gid();
+    let task = crate::owner::listen(&path, me, Some(group), f.mail.clone())
+        .await
+        .unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(
+        (meta.permissions().mode() & 0o777, meta.gid()),
+        (0o660, group)
+    );
     task.abort();
 }
 

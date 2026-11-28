@@ -3,7 +3,7 @@
 ## 0.6.0 — Mail the agent can only ask for
 
 - **`mail` in `jh serve`:** Gmail and Google Calendar through Executor, with the credential held by the server's user (`jh mail connect --account EMAIL`, a device-code sign-in; `--dry-run` to try it). Reading, drafting and archiving always run. `gmail.send`, `calendar.respond` and `calendar.createEvent` never run on the agent's call: each becomes an ask (a send is also saved as a draft) answered `needs_owner`, and runs only when the owner approves it. Writes take only their own fields. Every ask, approval and outcome is recorded in the ledger (`mail_gate` events). Without a connection nothing changes.
-- **The owner approves the exact ask:** `jh serve --owner USER --owner-socket PATH` believes only USER (checked with `SO_PEERCRED`) on that socket; `jh presence` is that user's SSH forced command (`pending`, `approve ID`, `discard ID`). `jh open --owner owner@server` makes the desktop app show each ask, with what it will send, as a card after a chat turn.
+- **The owner approves the exact ask:** `jh serve --owner USER --owner-socket PATH` believes only USER (checked with `SO_PEERCRED`) on that socket; `jh presence` is that user's SSH forced command (`pending`, `approve ID`, `discard ID`). With the owner's group the socket is 0660 in it. `jh open --owner owner@server` makes the desktop app show the newest ask after a chat turn, in its own card with what it will send; the agent's permission prompts cannot replace it.
 
 ## 0.5.2 — Chat and the SSH link no longer hang
 

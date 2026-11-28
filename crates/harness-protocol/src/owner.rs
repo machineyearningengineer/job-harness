@@ -26,32 +26,39 @@ pub fn parse_command(words: &str) -> anyhow::Result<Value> {
     }
 }
 
-/// The uid of local user `name` (or a number), from /etc/passwd.
+/// The uid and primary group of local user `name` (or a uid), from /etc/passwd. A uid
+/// that file does not list has no group here.
 #[cfg(unix)]
-pub fn uid_of(name: &str) -> anyhow::Result<u32> {
-    if let Ok(uid) = name.parse() {
-        return Ok(uid);
+pub fn ids_of(name: &str) -> anyhow::Result<(u32, Option<u32>)> {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let entry = passwd.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        let (user, uid, gid) = (fields.first()?, fields.get(2)?, fields.get(3)?);
+        (*user == name || *uid == name).then(|| Some((uid.parse().ok()?, gid.parse().ok()?)))?
+    });
+    match (entry, name.parse()) {
+        (Some((uid, gid)), _) => Ok((uid, Some(gid))),
+        (None, Ok(uid)) => Ok((uid, None)),
+        (None, Err(_)) => anyhow::bail!("No local user '{name}'"),
     }
-    std::fs::read_to_string("/etc/passwd")?
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split(':');
-            (fields.next() == Some(name))
-                .then(|| fields.nth(1)?.parse().ok())
-                .flatten()
-        })
-        .ok_or_else(|| anyhow::anyhow!("No local user '{name}'"))
 }
 
-/// Listen for the owner on `path` (mode 0666: the peer's uid is the check, so anyone
-/// may connect and only `owner` is believed).
+/// Listen for the owner on `path`. With the owner's group the socket is 0660 in that
+/// group, so nobody else can even connect (the server must be in the group); without,
+/// 0666. Either way only a peer whose uid is `owner` is believed.
 #[cfg(unix)]
 pub async fn listen(
     path: &std::path::Path,
     owner: u32,
+    group: Option<u32>,
     mail: Arc<Mail>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let listener = crate::remote::bind_unix(path, 0o666)?;
+    let listener = crate::remote::bind_unix(path, if group.is_some() { 0o660 } else { 0o666 })?;
+    if let Some(group) = group {
+        std::os::unix::fs::chown(path, None, Some(group)).map_err(|err| {
+            anyhow::anyhow!("Cannot give {} to group {group}: {err}", path.display())
+        })?;
+    }
     Ok(tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -73,21 +80,22 @@ async fn serve_one(stream: tokio::net::UnixStream, owner: u32, mail: &Mail) -> s
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let peer = stream.peer_cred()?.uid();
     let (read, mut write) = stream.into_split();
+    // Read the one line first, whoever sent it, so a refusal is not lost to a reset.
+    let mut line = String::new();
+    let mut reader = BufReader::new(read.take(4096));
+    let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await;
     let reply = if peer != owner {
         json!({"ok":false,"error":"Only the owner may answer asks"})
+    } else if !matches!(read, Ok(Ok(_))) {
+        json!({"ok":false,"error":"No request"})
     } else {
-        let mut line = String::new();
-        let mut reader = BufReader::new(read.take(4096));
-        match tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await {
-            Ok(Ok(_)) => match serde_json::from_str::<Value>(&line) {
-                // The same words the forced command accepts, and nothing else.
-                Ok(request) => match request_words(&request).and_then(|w| parse_command(&w).ok()) {
-                    Some(request) => mail.owner(&request).await,
-                    None => json!({"ok":false,"error":"pending, approve or discard"}),
-                },
-                Err(_) => json!({"ok":false,"error":"Send one JSON line"}),
+        match serde_json::from_str::<Value>(&line) {
+            // The same words the forced command accepts, and nothing else.
+            Ok(request) => match request_words(&request).and_then(|w| parse_command(&w).ok()) {
+                Some(request) => mail.owner(&request).await,
+                None => json!({"ok":false,"error":"pending, approve or discard"}),
             },
-            _ => json!({"ok":false,"error":"No request"}),
+            Err(_) => json!({"ok":false,"error":"Send one JSON line"}),
         }
     };
     write.write_all(format!("{reply}\n").as_bytes()).await

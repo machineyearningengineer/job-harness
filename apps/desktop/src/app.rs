@@ -39,6 +39,15 @@ use std::{
 };
 
 /// A dropped tunnel shows its banner only after this, so a quick reconnect is silent.
+/// How long ago, for a waiting ask.
+fn short_age(seconds: u64) -> String {
+    match seconds / 60 {
+        0 => "under a minute".into(),
+        1 => "1 minute".into(),
+        n => format!("{n} minutes"),
+    }
+}
+
 /// An agent's open permission request: (request, title, (option id, label)).
 type Permission = (String, String, Vec<(String, String)>);
 const LINK_BANNER_AFTER: Duration = Duration::from_secs(5);
@@ -351,6 +360,9 @@ pub struct JobHarnessApp {
     agent_problem: Option<String>,
     /// The agent's open permission request: (request, title, (option id, label)).
     permission: Option<Permission>,
+    /// The server's newest mail or calendar ask waiting for you, read through your own
+    /// login on the server (never from the agent), and when it appeared.
+    mail_ask: Option<(crate::acp::MailAsk, Instant)>,
     stream_turn_id: u64,
     chat_follow: bool,
     chat_ruler_hover: Option<usize>,
@@ -574,6 +586,7 @@ impl JobHarnessApp {
             link_seen: None,
             agent_problem: None,
             permission: None,
+            mail_ask: None,
             stream_turn_id: 0,
             chat_follow: true,
             chat_ruler_hover: None,
@@ -3258,6 +3271,7 @@ impl JobHarnessApp {
                             app.stream_status.clear();
                             app.stream_cancel = None;
                             app.refresh_snapshot_async(false, cx);
+                            app.load_mail_ask(cx);
                             dirty = true;
                         }
                         if dirty && app.chat_follow {
@@ -3881,9 +3895,157 @@ impl JobHarnessApp {
         )
     }
 
-    /// Above the composer: the agent's permission request with its options, or why
-    /// the server's chat is unavailable.
+    /// Read the newest waiting ask, if any, off the UI thread.
+    fn load_mail_ask(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let ask = cx
+                .background_executor()
+                .spawn(async move { crate::acp::next_ask() })
+                .await;
+            let shown = ask.is_some();
+            let _ = this.update(cx, |app, cx| {
+                app.mail_ask = ask.map(|ask| (ask, Instant::now()));
+                cx.notify();
+            });
+            if shown {
+                // Draw the button live once it may be clicked.
+                cx.background_executor()
+                    .timer(Duration::from_millis(1300))
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    /// Send or discard the shown ask, then show the next one.
+    fn answer_mail_ask(&mut self, approve: bool, cx: &mut Context<Self>) {
+        let Some((ask, shown)) = self.mail_ask.take() else {
+            return;
+        };
+        // A card that just appeared under the pointer is not approved by that click.
+        if approve && shown.elapsed() < Duration::from_millis(1200) {
+            self.mail_ask = Some((ask, shown));
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (id, verb) = (ask.id.clone(), ask.verb);
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::acp::answer_ask(&id, approve) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let (title, body) = match result {
+                    Ok(()) if approve => (
+                        format!("{verb}: done"),
+                        "Job Harness ran what you approved.".to_owned(),
+                    ),
+                    Ok(()) => ("Discarded".to_owned(), "Nothing was sent.".to_owned()),
+                    Err(err) => (format!("{verb}: not done"), err),
+                };
+                app.send_desktop_notification(
+                    &format!("ask-{}", ask.id),
+                    "Job Harness",
+                    &title,
+                    &body,
+                    None,
+                    false,
+                );
+                app.load_mail_ask(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The waiting ask: what it would send, headers first and the body scrollable, so
+    /// nothing in it can push the recipients out of sight.
+    fn render_mail_ask(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (ask, shown) = self.mail_ask.as_ref()?;
+        let (head, body) = ask.preview.split_once("\n\n").unwrap_or((&ask.preview, ""));
+        let mut lines = head.lines();
+        let question = lines.next().unwrap_or_default().to_owned();
+        let ready = shown.elapsed() >= Duration::from_millis(1200);
+        let button = |id: &'static str, label: String, approve: bool| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded(theme::r_sm())
+                .border_1()
+                .border_color(theme::lavender_border())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::row_hover()))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_mail_ask(approve, cx);
+                }))
+        };
+        let more = match ask.more {
+            0 => String::new(),
+            n => format!(" ({n} more waiting)"),
+        };
+        Some(
+            div()
+                .id("mail-ask")
+                .mx_3()
+                .mb_1()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded(theme::r_md())
+                .bg(theme::lavender_wash())
+                .border_1()
+                .border_color(theme::lavender_border())
+                .text_xs()
+                .text_color(theme::text_primary())
+                .child(div().child(format!("Job Harness: {question}{more}")))
+                .children(lines.map(|line| {
+                    div()
+                        .text_color(theme::text_secondary())
+                        .child(line.to_owned())
+                }))
+                .when(!body.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .id("mail-ask-body")
+                            .max_h(px(136.0))
+                            .overflow_y_scroll()
+                            .px_2()
+                            .py_1()
+                            .rounded(theme::r_sm())
+                            .bg(theme::surface_subtle())
+                            .child(body.to_owned()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            button("mail-ask-approve", ask.verb.to_owned(), true)
+                                .when(!ready, |b| b.opacity(0.5)),
+                        )
+                        .child(button("mail-ask-discard", "Discard".into(), false))
+                        .child(
+                            div()
+                                .text_color(theme::text_muted())
+                                .child(format!("asked {} ago", short_age(ask.age_seconds))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Above the composer: a waiting mail ask, the agent's permission request with its
+    /// options, or why the server's chat is unavailable.
     fn render_agent_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(card) = self.render_mail_ask(cx) {
+            return Some(card);
+        }
         let card = div()
             .mx_3()
             .mb_1()

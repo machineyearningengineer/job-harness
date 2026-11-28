@@ -36,9 +36,9 @@ const FREE: &[&str] = &[
 const GATED: &[&str] = &["gmail.send", "calendar.respond", "calendar.createEvent"];
 /// The audit events' tool name in the ledger.
 const AUDIT: &str = "mail_gate";
-/// Asks waiting for the owner, at most, and for how long.
+/// Asks waiting for the owner, at most, and for how long (a send's draft stays).
 const MAX_ASKS: usize = 20;
-const ASK_LIFE: Duration = Duration::from_secs(24 * 3600);
+const ASK_LIFE: Duration = Duration::from_secs(3600);
 pub const EXECUTOR_MCP: &str = "https://mcp.executor.sh/mcp";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -61,6 +61,7 @@ pub struct Config {
 /// `$XDG_CONFIG_HOME/job-harness/mail.json`, else `~/.config/job-harness/mail.json`.
 pub fn config_path() -> anyhow::Result<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .map(|base| base.join("job-harness/mail.json"))
@@ -108,57 +109,104 @@ fn refuse(code: &str, message: impl Into<String>, recovery: &str) -> Value {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    Text,
+    /// One line of text: no control or direction-changing characters, 500 at most.
+    Line,
+    /// Free text (newlines and tabs allowed), 100,000 characters at most.
+    Body,
     Flag,
-    Number,
-    Texts,
+    /// Minutes: a whole number from 1 to 1440.
+    Minutes,
+    /// Up to 50 lines.
+    Lines,
+    /// Up to 50 email addresses.
+    Addresses,
 }
 
-/// The fields an action that writes may carry, with their kinds; `None` for reads,
-/// which pass through. Anything else (another mailbox's `from`, another calendar, a
-/// raw message) is refused, so what the owner approves is all that is sent.
+/// The fields an action that writes may carry, with their kinds and whether they are
+/// required; `None` for reads, which pass through. Anything else (another mailbox's
+/// `from`, another calendar, HTML, `replyAll`) is refused, so what the owner approves
+/// is all that is sent, as they read it.
 fn fields(action: &str) -> Option<&'static [(&'static str, Kind, bool)]> {
     use Kind::*;
     Some(match action {
-        "gmail.send" | "gmail.draft" => &[
-            ("to", Texts, false),
-            ("cc", Texts, false),
-            ("bcc", Texts, false),
-            ("subject", Text, false),
-            ("body", Text, true),
+        "gmail.send" => &[
+            ("to", Addresses, true),
+            ("cc", Addresses, false),
+            ("bcc", Addresses, false),
+            ("subject", Line, true),
+            ("body", Body, true),
+            ("replyToMessageId", Line, false),
+        ],
+        "gmail.draft" => &[
+            ("to", Addresses, false),
+            ("cc", Addresses, false),
+            ("bcc", Addresses, false),
+            ("subject", Line, false),
+            ("body", Body, true),
             ("html", Flag, false),
-            ("replyToMessageId", Text, false),
+            ("replyToMessageId", Line, false),
             ("replyAll", Flag, false),
         ],
         "gmail.modify" => &[
-            ("threadIds", Texts, true),
+            ("threadIds", Lines, true),
             ("archive", Flag, false),
             ("read", Flag, false),
             ("starred", Flag, false),
-            ("addLabels", Texts, false),
-            ("removeLabels", Texts, false),
+            ("addLabels", Lines, false),
+            ("removeLabels", Lines, false),
         ],
         "calendar.respond" => &[
-            ("eventId", Text, true),
-            ("response", Text, true),
-            ("comment", Text, false),
+            ("eventId", Line, true),
+            ("response", Line, true),
+            ("comment", Body, false),
         ],
         "calendar.createEvent" => &[
-            ("summary", Text, true),
-            ("start", Text, true),
-            ("end", Text, false),
-            ("minutes", Number, false),
-            ("description", Text, false),
-            ("location", Text, false),
-            ("attendees", Texts, false),
+            ("summary", Line, true),
+            ("start", Line, true),
+            ("end", Line, false),
+            ("minutes", Minutes, false),
+            ("description", Body, false),
+            ("location", Line, false),
+            ("attendees", Addresses, false),
             ("meet", Flag, false),
-            ("timeZone", Text, false),
+            ("timeZone", Line, false),
         ],
         _ => return None,
     })
 }
 
-/// Refuse an input with fields the action does not take, or of the wrong kind.
+/// Characters that could make a preview read differently from what is sent.
+fn hidden(c: char, newlines: bool) -> bool {
+    (c.is_control() && !(newlines && (c == '\n' || c == '\t')))
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn fits(kind: Kind, value: &Value) -> bool {
+    let line = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| s.chars().count() <= 500 && !s.chars().any(|c| hidden(c, false)))
+    };
+    let lines = |v: &Value, each: &dyn Fn(&Value) -> bool| {
+        v.as_array()
+            .is_some_and(|items| items.len() <= 50 && items.iter().all(each))
+    };
+    match kind {
+        Kind::Line => line(value),
+        Kind::Body => value
+            .as_str()
+            .is_some_and(|s| s.chars().count() <= 100_000 && !s.chars().any(|c| hidden(c, true))),
+        Kind::Flag => value.is_boolean(),
+        Kind::Minutes => value.as_u64().is_some_and(|m| (1..=1440).contains(&m)),
+        Kind::Lines => lines(value, &line),
+        Kind::Addresses => lines(value, &|v| {
+            line(v)
+                && v.as_str()
+                    .is_some_and(|s| s.contains('@') && !s.chars().any(char::is_whitespace))
+        }),
+    }
+}
+
+/// Refuse an input with fields the action does not take, or not as it takes them.
 fn check(action: &str, input: &serde_json::Map<String, Value>) -> Result<(), String> {
     if action == "gmail.modify" && input.get("trash").is_some_and(|v| !v.is_null()) {
         return Err("Moving mail to the trash is not offered; archive it instead.".into());
@@ -170,22 +218,16 @@ fn check(action: &str, input: &serde_json::Map<String, Value>) -> Result<(), Str
         let Some((_, kind, _)) = allowed.iter().find(|(field, ..)| field == name) else {
             return Err(format!("{action} does not take '{name}'"));
         };
-        let fits = match kind {
-            _ if value.is_null() => true,
-            Kind::Text => value.is_string(),
-            Kind::Flag => value.is_boolean(),
-            Kind::Number => value.is_number(),
-            Kind::Texts => value
-                .as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string)),
-        };
-        if !fits {
-            return Err(format!("{action}: '{name}' has the wrong type"));
+        if !value.is_null() && !fits(*kind, value) {
+            return Err(format!(
+                "{action}: '{name}' is not one plain line, a list of them, an address list or a whole number of minutes as it should be, or is too long"
+            ));
         }
     }
+    let empty = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v == "";
     if let Some((name, ..)) = allowed
         .iter()
-        .find(|(name, _, required)| *required && input.get(*name).is_none_or(Value::is_null))
+        .find(|(name, _, required)| *required && input.get(*name).is_none_or(empty))
     {
         return Err(format!("{action} needs '{name}'"));
     }
@@ -200,19 +242,6 @@ fn check(action: &str, input: &serde_json::Map<String, Value>) -> Result<(), Str
             .any(|label| ["TRASH", "SPAM"].contains(&label.to_ascii_uppercase().as_str()))
     {
         return Err("Moving mail to the trash or spam is not offered.".into());
-    }
-    // Who a send reaches is what the owner sees: named, never left to the thread.
-    if action == "gmail.send" {
-        if input
-            .get("to")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-        {
-            return Err("gmail.send needs 'to' (for a reply too)".into());
-        }
-        if input.get("replyAll").is_some_and(|v| v == true) {
-            return Err("gmail.send does not take replyAll; name everyone in to and cc".into());
-        }
     }
     if action == "calendar.respond"
         && !["accepted", "declined", "tentative"]
@@ -267,6 +296,7 @@ fn preview(action: &str, input: &Value) -> String {
                     .map(|m| m.to_string())
                     .unwrap_or_default(),
             );
+            line("Time zone", text("timeZone").to_owned());
             line("Where", text("location").to_owned());
             line("Invite", list("attendees"));
             if input["meet"] == true {
@@ -281,11 +311,49 @@ fn preview(action: &str, input: &Value) -> String {
     }
 }
 
-/// One line for the audit, without the body.
-fn summary(action: &str, input: &Value) -> String {
-    let head = preview(action, input);
-    let head = head.split("\n\n").next().unwrap_or_default();
-    head.lines().skip(1).collect::<Vec<_>>().join("; ")
+/// A string the mailbox or calendar gave, made safe to show: one line, 200 at most.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| if hidden(c, false) { ' ' } else { c })
+        .take(200)
+        .collect()
+}
+
+/// The first of `keys` that `value` has as a string, made safe to show.
+fn field(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|k| value[*k].as_str())
+        .map(shown)
+        .unwrap_or_default()
+}
+
+/// `a`, or `b` when `a` is empty.
+fn or(a: String, b: String) -> String {
+    if a.is_empty() { b } else { a }
+}
+
+/// A message header (`from`, `subject`) anywhere in a message: as a key, or as a
+/// `{name, value}` pair.
+fn header(value: &Value, name: &str) -> Option<String> {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .find_map(|(k, v)| {
+                (k.eq_ignore_ascii_case(name))
+                    .then(|| v.as_str().map(shown))
+                    .flatten()
+            })
+            .or_else(|| {
+                (map.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                .then(|| map.get("value").and_then(Value::as_str).map(shown))
+                .flatten()
+            })
+            .or_else(|| map.values().find_map(|v| header(v, name))),
+        Value::Array(items) => items.iter().find_map(|v| header(v, name)),
+        _ => None,
+    }
 }
 
 /// The event with `id` anywhere in an agenda answer.
@@ -316,10 +384,24 @@ struct Ask {
     at: Instant,
 }
 
+impl Ask {
+    /// What the agent is told about its ask.
+    fn answer(&self) -> Value {
+        json!({"action":self.action,"ask":self.id,"drafted":self.drafted,"preview":self.preview})
+    }
+}
+
+/// The ask's headers on one line, for the audit (the body is in its request).
+fn headline(preview: &str) -> String {
+    let head = preview.split("\n\n").next().unwrap_or_default();
+    head.lines().skip(1).collect::<Vec<_>>().join("; ")
+}
+
 pub struct Mail {
     google: Google,
     engine: Arc<Engine>,
     asks: Mutex<Vec<Ask>>,
+    gate: tokio::sync::Mutex<()>,
 }
 
 /// Executor's Google tools with the credential in `path`.
@@ -342,6 +424,7 @@ impl Mail {
             google: Google::new(path),
             engine,
             asks: Mutex::new(Vec::new()),
+            gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -418,7 +501,22 @@ impl Mail {
         input.insert("account".into(), json!(config.account));
         let input = Value::Object(input);
         if !gated {
-            return Ok(match self.google.call(&config, action, &input).await {
+            let out = self.google.call(&config, action, &input).await;
+            // What the agent changed in the mailbox itself is on record too.
+            if matches!(action, "gmail.draft" | "gmail.modify") && out.is_ok() {
+                let mut about = input.clone();
+                if let Some(fields) = about.as_object_mut() {
+                    fields.remove("body");
+                    fields.remove("account");
+                }
+                self.audit(
+                    format!("mail-{}", uuid::Uuid::new_v4()),
+                    json!({"action":action,"input":input}),
+                    json!({"status":"done","summary":format!("{action}: {about}")}),
+                )
+                .await?;
+            }
+            return Ok(match out {
                 Ok(value) => envelope(true, value, None),
                 Err(Failure::NotSent(err) | Failure::Unknown(err)) => refuse(
                     "mail_failed",
@@ -438,6 +536,8 @@ impl Mail {
                 "Pass a new idempotency_key for each distinct action; repeat it only to ask about the same one.",
             ));
         };
+        // One gated step at a time: asking, approving and discarding never interleave.
+        let _gate = self.gate.lock().await;
         if let Some(prior) = self.recorded(format!("mail-outcome:{key}")).await? {
             return Ok(replayed(prior));
         }
@@ -445,21 +545,20 @@ impl Mail {
             return Ok(outcome_unknown(action));
         }
         let request = json!({"action":action,"input":input});
-        let existing = self.asks().iter().find(|ask| ask.key == key).map(|ask| {
-            (
-                (ask.id.clone(), ask.drafted.clone(), ask.preview.clone()),
-                ask.action == action && ask.input == input,
-            )
-        });
-        let (id, drafted, shown) = match existing {
-            Some((_, false)) => {
+        let existing = self
+            .asks()
+            .iter()
+            .find(|ask| ask.key == key)
+            .map(|ask| (ask.action == action && ask.input == input).then(|| ask.answer()));
+        let answer = match existing {
+            Some(Some(answer)) => answer,
+            Some(None) => {
                 return Ok(refuse(
                     "idempotency_conflict",
                     format!("idempotency_key '{key}' already asks for something else"),
                     "Use a new idempotency_key for a different action.",
                 ));
             }
-            Some((ask, true)) => ask,
             None => {
                 if self.asks().len() >= MAX_ASKS {
                     return Ok(refuse(
@@ -468,6 +567,16 @@ impl Mail {
                         "Tell the owner asks are waiting; do not ask again until they answer.",
                     ));
                 }
+                let shown = match self.describe(&config, action, &input).await {
+                    Ok(shown) => shown,
+                    Err(why) => {
+                        return Ok(refuse(
+                            "invalid_arguments",
+                            why,
+                            "Check the id with calendar.agenda.",
+                        ));
+                    }
+                };
                 let drafted = if action == "gmail.send" {
                     match self.google.call(&config, "gmail.draft", &input).await {
                         Ok(draft) => draft,
@@ -478,28 +587,27 @@ impl Mail {
                 } else {
                     Value::Null
                 };
-                let shown = self.describe(&config, action, &input).await;
-                let id = uuid::Uuid::new_v4().to_string();
+                let ask = Ask {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    key: key.to_owned(),
+                    action: action.to_owned(),
+                    input: input.clone(),
+                    preview: shown,
+                    drafted,
+                    at: Instant::now(),
+                };
+                // A key asked before (then lost to a restart or expiry) for something
+                // else is refused by the ledger.
                 self.audit(
                     format!("mail-ask:{key}"),
                     request.clone(),
-                    json!({"status":"asked","summary":format!("asked: {action} {}", summary(action, &input)),
-                        "ask":id,"request":request,"drafted":drafted}),
+                    json!({"status":"asked","summary":format!("asked: {action} {}", headline(&ask.preview)),
+                        "ask":ask.id,"request":request,"drafted":ask.drafted}),
                 )
                 .await?;
-                let mut asks = self.asks();
-                if !asks.iter().any(|ask| ask.key == key) {
-                    asks.push(Ask {
-                        id: id.clone(),
-                        key: key.to_owned(),
-                        action: action.to_owned(),
-                        input: input.clone(),
-                        preview: shown.clone(),
-                        drafted: drafted.clone(),
-                        at: Instant::now(),
-                    });
-                }
-                (id, drafted, shown)
+                let answer = ask.answer();
+                self.asks().push(ask);
+                answer
             }
         };
         let message = if action == "gmail.send" {
@@ -509,7 +617,7 @@ impl Mail {
         };
         Ok(envelope(
             false,
-            json!({"action":action,"ask":id,"drafted":drafted,"preview":shown}),
+            answer,
             Some((
                 "needs_owner",
                 message.into(),
@@ -518,48 +626,57 @@ impl Mail {
         ))
     }
 
-    /// The ask as the owner will see it. An invitation is named by the calendar, not by
-    /// the agent: its title, time and organizer, looked up by its id.
-    async fn describe(&self, config: &Config, action: &str, input: &Value) -> String {
+    /// The ask as the owner will see it. What it answers or replies to is named by the
+    /// mailbox and the calendar, not by the agent: an invitation's title, time and
+    /// organizer, a reply's original sender and subject. An invitation that cannot be
+    /// found is refused.
+    async fn describe(
+        &self,
+        config: &Config,
+        action: &str,
+        input: &Value,
+    ) -> Result<String, String> {
         let shown = preview(action, input);
-        if action != "calendar.respond" {
-            return shown;
-        }
-        let agenda = json!({"account":config.account,"days":120});
-        let event = match self.google.call(config, "calendar.agenda", &agenda).await {
-            Ok(events) => find_event(&events, input["eventId"].as_str().unwrap_or_default()),
-            Err(_) => None,
-        };
-        let about = match event {
-            Some(event) => {
-                let pick = |v: &Value, keys: &[&str]| {
-                    keys.iter()
-                        .find_map(|k| v[*k].as_str())
-                        .unwrap_or_default()
-                        .to_owned()
-                };
-                let start = &event["start"];
+        let (head, rest) = shown.split_once('\n').unwrap_or((&shown, ""));
+        let about = match action {
+            "calendar.respond" => {
+                let agenda = json!({"account":config.account,"days":120});
+                let id = input["eventId"].as_str().unwrap_or_default();
+                let event = match self.google.call(config, "calendar.agenda", &agenda).await {
+                    Ok(events) => find_event(&events, id),
+                    Err(_) => None,
+                }
+                .ok_or("That invitation is not in the calendar's next 120 days.")?;
                 format!(
                     "Event: {}\nWhen: {}\nOrganizer: {}",
-                    pick(&event, &["summary", "title"]),
-                    start
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| pick(start, &["dateTime", "date"])),
-                    event["organizer"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| pick(&event["organizer"], &["email", "displayName"])),
+                    field(&event, &["summary", "title"]),
+                    or(
+                        field(&event["start"], &["dateTime", "date"]),
+                        field(&event, &["start"])
+                    ),
+                    or(
+                        field(&event["organizer"], &["email", "displayName"]),
+                        field(&event, &["organizer"])
+                    ),
                 )
             }
-            None => {
-                "Event: not found in your calendar's next 120 days; look before answering".into()
+            "gmail.send" if input["replyToMessageId"].is_string() => {
+                let read = json!({"account":config.account,"messageId":input["replyToMessageId"]});
+                match self.google.call(config, "gmail.readMessage", &read).await {
+                    Ok(message) => format!(
+                        "Replying to: {} ({})",
+                        header(&message, "from").unwrap_or_else(|| "an unknown sender".into()),
+                        header(&message, "subject").unwrap_or_default()
+                    ),
+                    Err(_) => {
+                        "Replying to: a message the mailbox could not show; look before sending"
+                            .into()
+                    }
+                }
             }
+            _ => return Ok(shown),
         };
-        match shown.split_once('\n') {
-            Some((head, rest)) => format!("{head}\n{about}\n{rest}"),
-            None => format!("{shown}\n{about}"),
-        }
+        Ok(format!("{head}\n{about}\n{rest}"))
     }
 
     /// One request from the owner socket: `pending`, `approve ID` or `discard ID`.
@@ -573,9 +690,11 @@ impl Mail {
     async fn owner_inner(&self, request: &Value) -> anyhow::Result<Value> {
         let op = request["op"].as_str().unwrap_or_default();
         if op == "pending" {
+            // Newest first: the one just asked for in the chat is the one shown.
             let asks: Vec<Value> = self
                 .asks()
                 .iter()
+                .rev()
                 .map(|ask| {
                     json!({"id":ask.id,"action":ask.action,"preview":ask.preview,
                         "asked_seconds_ago":ask.at.elapsed().as_secs()})
@@ -583,6 +702,7 @@ impl Mail {
                 .collect();
             return Ok(envelope(true, json!({"asks":asks}), None));
         }
+        let _gate = self.gate.lock().await;
         let id = request["id"].as_str().unwrap_or_default();
         let taken = {
             let mut asks = self.asks();
@@ -599,11 +719,14 @@ impl Mail {
         };
         let (action, input, key) = (ask.action.as_str(), &ask.input, ask.key.as_str());
         let request = json!({"action":action,"input":input});
-        let about = format!("{action} {}", summary(action, input));
+        let about = format!("{action} {}", headline(&ask.preview));
+        let outcome = format!("mail-outcome:{key}");
+        if let Some(prior) = self.recorded(outcome.clone()).await? {
+            return Ok(replayed(prior));
+        }
         if op == "discard" {
             let recorded = json!({"status":"discarded","summary":format!("discarded: {about}")});
-            self.audit(format!("mail-outcome:{key}"), request, recorded.clone())
-                .await?;
+            self.audit(outcome, request, recorded).await?;
             return Ok(envelope(true, json!({"discarded":true}), None));
         }
         let Some(config) = load(&self.google.path) else {
@@ -627,8 +750,7 @@ impl Mail {
             Err(Failure::Unknown(err)) => ("unknown", Value::Null, Some(err)),
         };
         let recorded = json!({"status":status,"summary":format!("{status}: {about}"),"result":result,"error":error});
-        self.audit(format!("mail-outcome:{key}"), request, recorded.clone())
-            .await?;
+        self.audit(outcome, request, recorded.clone()).await?;
         Ok(match status {
             "done" => envelope(true, json!({"action":action,"result":result}), None),
             _ => replayed(recorded),
@@ -641,6 +763,7 @@ impl Google {
         Self {
             path,
             http: reqwest::Client::builder()
+                .https_only(true)
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("HTTP client"),
@@ -908,6 +1031,7 @@ pub async fn connect(account: &str, dry_run: bool) -> anyhow::Result<Value> {
         return Ok(json!({"connected":true,"provider":"dry-run","account":account,"config":path}));
     }
     let http = reqwest::Client::builder()
+        .https_only(true)
         .timeout(Duration::from_secs(30))
         .build()?;
     let mcp = reqwest::Url::parse(EXECUTOR_MCP)?;
@@ -923,7 +1047,8 @@ pub async fn connect(account: &str, dry_run: bool) -> anyhow::Result<Value> {
     let issuer = reqwest::Url::parse(
         resource["authorization_servers"][0]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Executor names no authorization server"))?,
+            .filter(|url| url.starts_with("https://"))
+            .ok_or_else(|| anyhow::anyhow!("Executor names no https authorization server"))?,
     )?;
     let server = get_json(
         &http,

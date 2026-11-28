@@ -768,7 +768,7 @@ fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let remote = format!("unix:{}", serve_sock.display());
-    let send = r#"{"action":"gmail.send","idempotency_key":"k1","input":{"to":["a@example.invalid"],"body":"hi"}}"#;
+    let send = r#"{"action":"gmail.send","idempotency_key":"k1","input":{"to":["a@example.invalid"],"subject":"Hi","body":"hi"}}"#;
     let bot = || {
         jh(
             &["call", "mail", "--input", send],

@@ -252,13 +252,13 @@ async fn serve_unix(root: &Path, path: &Path, owner: Option<Owner>) -> anyhow::R
     let listener = bind_unix(path, 0o660)?;
     let _owner = match owner {
         Some(owner) => {
-            let uid = crate::owner::uid_of(&owner.user)?;
+            let (uid, group) = crate::owner::ids_of(&owner.user)?;
             eprintln!(
                 "mail asks answered by {} (uid {uid}) on unix:{}",
                 owner.user,
                 owner.socket.display()
             );
-            Some(crate::owner::listen(&owner.socket, uid, mail).await?)
+            Some(crate::owner::listen(&owner.socket, uid, group, mail).await?)
         }
         None => None,
     };

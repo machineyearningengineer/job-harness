@@ -82,10 +82,20 @@ impl Engine {
         let _guard = storage::WorkspaceLock::acquire(&self.root, true)?;
         let mut state = self.load_state()?;
         self.recover(&mut state)?;
+        let request_sha256 = domain::digest(&domain::encoded(request)?);
         if let Some(prior) = external_event(&state, tool, key)? {
+            // The same key for another request is refused, never taken as its outcome.
+            let same = state["events"].as_array().into_iter().flatten().any(|e| {
+                e["idempotency_key"] == key && e["request_sha256"] == request_sha256.as_str()
+            });
+            if !same {
+                return Err(Error::new(
+                    "idempotency_conflict",
+                    "Idempotency key already used for another request; choose a new key",
+                ));
+            }
             return Ok(Some(prior));
         }
-        let request_sha256 = domain::digest(&domain::encoded(request)?);
         state["events"].as_array_mut().unwrap().push(json!({"idempotency_key":key,"request_sha256":request_sha256,"tool":tool,"at":domain::now(),"run_id":null,"result":result}));
         crate::state::save(&self.root, &state)?;
         Ok(None)
