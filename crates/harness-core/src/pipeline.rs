@@ -200,24 +200,31 @@ pub fn build(root: &Path) -> Result<Pipeline> {
             markdown: render(&[]),
         });
     }
-    let mut paths = fs::read_dir(directory)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    paths.sort();
+    // Resolve the directory once; each entry is then a direct child whose type
+    // the listing already reports, so a large ledger costs one read per record.
+    let directory = crate::workspace::safe_path(root, "applications")?;
+    let mut entries = fs::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
     let mut records = Vec::new();
-    for path in paths {
+    for entry in entries {
+        let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let kind = fs::symlink_metadata(&path)?.file_type();
+        let kind = entry.file_type()?;
         if !kind.is_file() && !kind.is_symlink() {
             continue;
         }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
+        let file_name = entry.file_name();
+        let name = file_name
+            .to_str()
             .ok_or_else(|| HarnessError::validation("Non-UTF-8 vacancy filename"))?;
-        let path = crate::workspace::safe_path(root, &format!("applications/{name}"))?;
+        let path = if kind.is_file() && crate::workspace::portable_relative_path(name) {
+            path
+        } else {
+            // Refuses symlinks and non-portable names exactly as before.
+            crate::workspace::safe_path(root, &format!("applications/{name}"))?
+        };
         let text = fs::read_to_string(path)?;
         let title = TITLE_RX.captures(&text).map(|c| c[1].to_string());
         let matches = TRACKING_RX.captures_iter(&text).collect::<Vec<_>>();

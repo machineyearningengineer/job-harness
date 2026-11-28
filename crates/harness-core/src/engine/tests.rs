@@ -2227,3 +2227,41 @@ fn role_duplicates_are_found_across_title_separators() {
         );
     }
 }
+
+/// The desktop board loads `bootstrap` + `review_queue` on every launch. Both
+/// parse every record, so per-record work (once a regex compile per date) made a
+/// 1,500-record ledger take ~0.5 s per call in release. The budget is loose for
+/// debug builds and slow CI disks; the old code took several times longer.
+#[test]
+fn board_reads_stay_fast_on_a_large_ledger() {
+    let dir = fixture();
+    let body = "Synthetic vacancy text. ".repeat(200);
+    for i in 0..1500 {
+        let stage = ["saved", "applied", "screening", "closed"][i % 4];
+        let tracking = json!({"stage":stage,"company":format!("Company {i}"),"checked":"2026-11-01","submitted_at":"2026-10-30","vacancy_url":format!("https://jobs.example.com/{i}"),"next_action":"Review"});
+        fs::write(
+            dir.path()
+                .join(format!("applications/2026-11-01-company-{i:04}.md")),
+            format!("# Company {i} — Engineer\n\n<!-- tracking\n{tracking:#}\n-->\n\n{body}\n"),
+        )
+        .unwrap();
+    }
+    let h = Engine::open(dir.path()).unwrap();
+    for (tool, args) in [
+        (
+            "bootstrap",
+            json!({"operation":"daily_check","capabilities":[]}),
+        ),
+        ("review_queue", json!({"limit":50})),
+    ] {
+        call(&h, tool, args.clone());
+        let started = std::time::Instant::now();
+        call(&h, tool, args);
+        let elapsed = started.elapsed();
+        let budget = if cfg!(debug_assertions) { 3000 } else { 300 };
+        assert!(
+            elapsed.as_millis() < budget,
+            "{tool} took {elapsed:?} on 1,500 records"
+        );
+    }
+}
