@@ -254,12 +254,17 @@ fn app_args(
     identity: Option<&Path>,
     socket: Option<&str>,
     agents_socket: Option<&str>,
+    owner: Option<&str>,
 ) -> anyhow::Result<Vec<std::ffi::OsString>> {
     let mut args: Vec<std::ffi::OsString> = vec!["--ssh".into(), ssh.into()];
     if let Some(identity) = identity {
         args.extend(["--identity".into(), std::path::absolute(identity)?.into()]);
     }
-    for (flag, value) in [("--socket", socket), ("--agents-socket", agents_socket)] {
+    for (flag, value) in [
+        ("--socket", socket),
+        ("--agents-socket", agents_socket),
+        ("--owner", owner),
+    ] {
         if let Some(value) = value {
             args.extend([flag.into(), value.into()]);
         }
@@ -274,6 +279,7 @@ pub fn open(
     identity: Option<&Path>,
     socket: Option<&str>,
     agents_socket: Option<&str>,
+    owner: Option<&str>,
 ) -> anyhow::Result<Value> {
     // Run the desktop binary itself, so two servers can be open at once. Prefer one
     // next to this binary, then the macOS app bundle, then PATH.
@@ -284,7 +290,7 @@ pub fn open(
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("job-harness-desktop"));
     let mut app = Command::new(binary);
-    app.args(app_args(ssh, identity, socket, agents_socket)?);
+    app.args(app_args(ssh, identity, socket, agents_socket, owner)?);
     app.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -469,7 +475,7 @@ mod tests {
     #[test]
     fn open_passes_the_server_and_its_sockets_to_the_app() {
         assert_eq!(
-            app_args("bot@server", None, None, None).unwrap(),
+            app_args("bot@server", None, None, None, None).unwrap(),
             ["--ssh", "bot@server"]
         );
         let id = std::path::absolute("/keys/id").unwrap();
@@ -478,6 +484,7 @@ mod tests {
             Some(&id),
             Some("/run/jh/serve.sock"),
             Some("/run/user/1/agents.sock"),
+            Some("owner@server"),
         )
         .unwrap();
         assert_eq!(
@@ -490,7 +497,9 @@ mod tests {
                 "--socket",
                 "/run/jh/serve.sock",
                 "--agents-socket",
-                "/run/user/1/agents.sock"
+                "/run/user/1/agents.sock",
+                "--owner",
+                "owner@server"
             ]
         );
     }

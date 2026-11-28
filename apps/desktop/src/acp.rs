@@ -497,6 +497,8 @@ pub fn stream_turn(
     {
         set_option(&agent, &session, id, model)?;
     }
+    // The owner is typing in this session: gated actions may run until the turn ends.
+    let _window = OwnerWindow::open(&session, tx);
     let mut feed = Feed::attach(&agent, &session, None)?;
     // The host runs the prompt; its end arrives on the feed, even after a reconnect,
     // named with this turn so a cancelled turn's late end is not taken for this one's.
@@ -557,6 +559,41 @@ pub fn stream_turn(
 /// names none).
 fn of_turn(event: &Value, turn: &Value) -> bool {
     event.get("end").is_none() || event["turn"].is_null() || event["turn"] == *turn
+}
+
+/// An owner window for one chat session, open for one turn (at most 15 minutes on
+/// the server) and closed when dropped. Without `--owner` there is none, and the
+/// server's gated actions (sending mail, answering invitations) stay drafts.
+struct OwnerWindow(Option<String>);
+
+impl OwnerWindow {
+    fn open(session: &str, tx: &Sender<StreamEvent>) -> Self {
+        let Some(tunnel) = crate::ssh::tunnel() else {
+            return Self(None);
+        };
+        match tunnel.owner(&format!("open {session} 900")) {
+            Some(Ok(())) => Self(Some(session.to_owned())),
+            Some(Err(err)) => {
+                let _ = tx.send(StreamEvent::Status(format!(
+                    "Could not confirm you are here ({err}); sending stays a draft."
+                )));
+                Self(None)
+            }
+            None => Self(None),
+        }
+    }
+}
+
+impl Drop for OwnerWindow {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            std::thread::spawn(move || {
+                if let Some(tunnel) = crate::ssh::tunnel() {
+                    let _ = tunnel.owner(&format!("close {session}"));
+                }
+            });
+        }
+    }
 }
 
 fn text_of(content: &Value) -> String {

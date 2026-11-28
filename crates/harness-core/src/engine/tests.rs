@@ -2227,3 +2227,42 @@ fn role_duplicates_are_found_across_title_separators() {
         );
     }
 }
+
+#[test]
+fn external_actions_are_recorded_once_and_listed() {
+    let t = fixture();
+    let h = Engine::open(t.path()).unwrap();
+    let request = json!({"action":"gmail.send"});
+    let result = json!({"status":"begun","summary":"gmail.send to a@example.invalid"});
+    assert_eq!(
+        h.record_external("mail_gate", "mail:k1", &request, &result)
+            .unwrap(),
+        None
+    );
+    // The same key returns what was recorded and writes nothing new.
+    let again = h
+        .record_external("mail_gate", "mail:k1", &request, &json!({"status":"other"}))
+        .unwrap();
+    assert_eq!(again, Some(result.clone()));
+    assert_eq!(
+        h.recorded_external("mail_gate", "mail:k1").unwrap(),
+        Some(result)
+    );
+    assert_eq!(h.recorded_external("mail_gate", "mail:none").unwrap(), None);
+    // A key another tool recorded is never taken as this tool's outcome.
+    assert_eq!(
+        h.record_external("other", "mail:k1", &request, &json!({}))
+            .unwrap_err()
+            .code,
+        "idempotency_conflict"
+    );
+    let listed = call(&h, "list_events", json!({}));
+    assert!(
+        listed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["tool"] == "mail_gate" && e["summary"] == "gmail.send to a@example.invalid"),
+        "{listed}"
+    );
+}

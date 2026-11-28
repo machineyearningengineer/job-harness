@@ -27,6 +27,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Tunnel {
     target: String,
     identity: Option<PathBuf>,
+    /// The owner's login on the server (`--owner`), which opens owner windows for the
+    /// chat sessions the owner types in; the agent's own login cannot.
+    owner: Option<String>,
     /// The server sockets to forward, in order; one with a `$` is expanded by the
     /// server's shell once.
     sockets: Mutex<Vec<String>>,
@@ -64,6 +67,7 @@ pub const AGENTS_SOCKET: &str = "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/job-harn
 pub fn open(
     target: String,
     identity: Option<PathBuf>,
+    owner: Option<String>,
     sockets: Vec<String>,
 ) -> std::io::Result<&'static Arc<Tunnel>> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -74,6 +78,7 @@ pub fn open(
     let tunnel = Arc::new(Tunnel {
         target,
         identity,
+        owner,
         sockets: Mutex::new(sockets),
         dir,
         state: Mutex::new(State {
@@ -176,6 +181,36 @@ impl Tunnel {
         command
     }
 
+    /// Tell the server, as the owner's login, `open SESSION SECONDS` or `close SESSION`
+    /// (its forced command takes nothing else). Its own master is kept a while, so
+    /// each turn after the first costs one round trip. `None` without `--owner`.
+    pub fn owner(&self, words: &str) -> Option<Result<(), String>> {
+        let owner = self.owner.as_ref()?;
+        let ssh = |args: &[&str]| {
+            let mut command = Command::new("ssh");
+            command.arg("-S").arg(self.dir.join("o"));
+            command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+            if let Some(identity) = &self.identity {
+                command
+                    .args(["-o", "IdentitiesOnly=yes", "-i"])
+                    .arg(identity);
+            }
+            command.args(args).arg(owner).stdin(Stdio::null());
+            command
+        };
+        if quiet(&mut ssh(&["-O", "check"])).is_err() {
+            // Backgrounded after it connects; no pipes, so nothing waits on it.
+            let started = ssh(&["-M", "-f", "-N", "-o", "ControlPersist=600"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if !started.is_ok_and(|status| status.success()) {
+                return Some(Err(format!("ssh {owner} did not connect")));
+            }
+        }
+        Some(quiet(ssh(&["-T"]).args(["--", words])).map(|_| ()))
+    }
+
     /// Forward `local` (removed first if stale) to the server's Unix socket.
     fn forward(&self, local: &Path, remote: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(local);
@@ -206,6 +241,12 @@ impl Tunnel {
         let mut command = self.ssh();
         command.args(["-O", "exit", &self.target]);
         let _ = quiet(&mut command);
+        if let Some(owner) = &self.owner {
+            let mut command = Command::new("ssh");
+            command.arg("-S").arg(self.dir.join("o"));
+            command.args(["-O", "exit", owner]).stdin(Stdio::null());
+            let _ = quiet(&mut command);
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 

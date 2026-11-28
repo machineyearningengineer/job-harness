@@ -34,6 +34,8 @@ struct AppState {
     tx: broadcast::Sender<u64>,
     /// `user@hostname` of the serving process, so clients can say where they are connected.
     host: String,
+    /// The `mail` tool, gated by owner windows.
+    mail: Arc<crate::mail::Mail>,
 }
 
 fn server_host() -> String {
@@ -82,6 +84,15 @@ async fn call_tool(
     } else {
         req.arguments
     };
+    if tool == "mail" {
+        let out = state.mail.call(&args).await;
+        let status = if out["ok"] == true {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (status, Json(out));
+    }
     let out = tokio::task::spawn_blocking(move || engine.call(&tool, &args))
         .await
         .unwrap_or_else(|_| {
@@ -156,8 +167,17 @@ fn spawn_watcher(
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
-pub fn router(root: &Path) -> anyhow::Result<(Router, Option<RecommendedWatcher>)> {
+/// `windows` are the owner's open chat sessions, for the `mail` tool's gated actions.
+pub fn router(
+    root: &Path,
+    windows: crate::owner::Windows,
+) -> anyhow::Result<(Router, Option<RecommendedWatcher>)> {
     let engine = Arc::new(Engine::open(root)?);
+    let mail = Arc::new(crate::mail::Mail::new(
+        crate::mail::config_path()?,
+        engine.clone(),
+        windows,
+    ));
     // Refuse to serve a ledger whose coordinator this binary cannot read.
     harness_core::state::load_for_read(engine.root())?;
     let revision = Arc::new(AtomicU64::new(1));
@@ -168,6 +188,7 @@ pub fn router(root: &Path) -> anyhow::Result<(Router, Option<RecommendedWatcher>
         revision,
         tx,
         host: server_host(),
+        mail,
     };
     let app = Router::new()
         .route("/v1/health", get(health))
@@ -179,7 +200,13 @@ pub fn router(root: &Path) -> anyhow::Result<(Router, Option<RecommendedWatcher>
     Ok((app, watcher))
 }
 
-pub async fn serve(root: &Path, bind: &str) -> anyhow::Result<()> {
+/// The owner's login and the socket only it is believed on (see [`crate::owner`]).
+pub struct Owner {
+    pub user: String,
+    pub socket: PathBuf,
+}
+
+pub async fn serve(root: &Path, bind: &str, owner: Option<Owner>) -> anyhow::Result<()> {
     let Some(path) = bind.strip_prefix("unix:") else {
         return Err(harness_core::HarnessError::new(
             "invalid_arguments",
@@ -188,9 +215,12 @@ pub async fn serve(root: &Path, bind: &str) -> anyhow::Result<()> {
         .into());
     };
     #[cfg(unix)]
-    return serve_unix(root, Path::new(path)).await;
+    return serve_unix(root, Path::new(path), owner).await;
     #[cfg(not(unix))]
-    anyhow::bail!("jh serve needs Unix sockets; run it on Linux or macOS ({root:?}, {path})");
+    anyhow::bail!(
+        "jh serve needs Unix sockets; run it on Linux or macOS ({root:?}, {path}, {})",
+        owner.is_some()
+    );
 }
 
 /// Listen on a Unix socket created with `mode`, never wider even for an instant.
@@ -216,9 +246,22 @@ pub fn bind_unix(path: &Path, mode: u32) -> anyhow::Result<tokio::net::UnixListe
 /// Serve on a Unix socket: mode 0660, so its owner and group may call and nobody
 /// else may. The directory (made by the service manager) decides who can reach it.
 #[cfg(unix)]
-async fn serve_unix(root: &Path, path: &Path) -> anyhow::Result<()> {
-    let (app, _watcher) = router(root)?;
+async fn serve_unix(root: &Path, path: &Path, owner: Option<Owner>) -> anyhow::Result<()> {
+    let windows = crate::owner::Windows::default();
+    let (app, _watcher) = router(root, windows.clone())?;
     let listener = bind_unix(path, 0o660)?;
+    let _owner = match owner {
+        Some(owner) => {
+            let uid = crate::owner::uid_of(&owner.user)?;
+            eprintln!(
+                "owner windows for {} (uid {uid}) on unix:{}",
+                owner.user,
+                owner.socket.display()
+            );
+            Some(crate::owner::listen(&owner.socket, uid, windows).await?)
+        }
+        None => None,
+    };
     eprintln!(
         "job-harness {} remote server listening on unix:{}",
         env!("CARGO_PKG_VERSION"),
@@ -260,6 +303,7 @@ impl Client {
     /// The server's envelope. Without one, a 4xx is the request's fault and is not
     /// retried; anything else is `remote_unavailable`.
     pub async fn call(&self, tool: &str, arguments: &Value) -> Value {
+        let arguments = with_session(tool, arguments, |name| std::env::var(name).ok());
         let response = self
             .http
             .post("http://localhost/v1/call")
@@ -281,6 +325,21 @@ impl Client {
             Err(err) => unavailable(&format!("Cannot reach {}: {err}", self.endpoint)),
         }
     }
+}
+
+/// A `mail` call names the chat session it runs in: the caller's, unless it says.
+/// Agents export it to their commands (`HERMES_SESSION_ID` for Hermes over ACP).
+fn with_session(tool: &str, arguments: &Value, env: impl Fn(&str) -> Option<String>) -> Value {
+    let mut arguments = arguments.clone();
+    if tool == "mail"
+        && arguments.get("session").is_none()
+        && let Some(session) = ["JOB_HARNESS_SESSION", "HERMES_SESSION_ID"]
+            .into_iter()
+            .find_map(|name| env(name).filter(|value| !value.is_empty()))
+    {
+        arguments["session"] = json!(session);
+    }
+    arguments
 }
 
 fn rejected(status: reqwest::StatusCode) -> Value {
@@ -308,7 +367,7 @@ mod tests {
     async fn health_names_the_ledger_and_its_host() {
         let dir = tempfile::tempdir().unwrap();
         harness_core::workspace::initialize(dir.path()).unwrap();
-        let (app, _w) = router(dir.path()).unwrap();
+        let (app, _w) = router(dir.path(), Default::default()).unwrap();
         let ok_health = app
             .oneshot(
                 Request::builder()
@@ -327,10 +386,28 @@ mod tests {
         assert!(host.contains('@') && !host.ends_with('@'), "{host}");
     }
 
+    #[test]
+    fn mail_calls_carry_the_callers_chat_session() {
+        let env = |name: &str| (name == "HERMES_SESSION_ID").then(|| "acp-1".to_owned());
+        assert_eq!(with_session("mail", &json!({}), env)["session"], "acp-1");
+        let given = json!({"session":"mine"});
+        assert_eq!(with_session("mail", &given, env)["session"], "mine");
+        assert!(
+            with_session("bootstrap", &json!({}), env)
+                .get("session")
+                .is_none()
+        );
+        assert!(
+            with_session("mail", &json!({}), |_| None)
+                .get("session")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn only_a_unix_socket_is_served_or_called() {
         let dir = tempfile::tempdir().unwrap();
-        let err = serve(dir.path(), "127.0.0.1:7420").await.unwrap_err();
+        let err = serve(dir.path(), "127.0.0.1:7420", None).await.unwrap_err();
         assert!(err.to_string().contains("unix:PATH"), "{err}");
         assert!(Client::new("http://127.0.0.1:7420").is_err());
     }
@@ -347,7 +424,7 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
         tokio::spawn({
             let (ledger, socket) = (ledger.clone(), socket.clone());
-            async move { serve_unix(&ledger, &socket).await }
+            async move { serve_unix(&ledger, &socket, None).await }
         });
         let client = Client::new(&format!("unix:{}", socket.display())).unwrap();
         let mut ok = json!(null);
@@ -388,7 +465,7 @@ mod tests {
         // Anything else at the path is left alone and the server refuses to start.
         let file = dir.path().join("not-a-socket");
         std::fs::write(&file, "keep").unwrap();
-        assert!(serve_unix(&ledger, &file).await.is_err());
+        assert!(serve_unix(&ledger, &file, None).await.is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     }
 }

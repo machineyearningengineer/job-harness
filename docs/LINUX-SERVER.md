@@ -215,6 +215,69 @@ one JSON object per line on the socket:
 The Hermes gateway's own WebSocket protocol could be added later as another way in;
 ACP covers chat today.
 
+## Mail and calendar the agent can only ask for
+
+An agent in remote mode can be given Gmail and Google Calendar without being able to
+send anything on its own. `jh serve` holds the credential and offers one tool, `mail`;
+outbound actions run only while **you** are in a chat turn with that agent, which the
+agent cannot fake, and every attempt is recorded in the ledger. It goes through
+[Executor](https://executor.sh), which links your Google accounts; nothing changes on
+a server where mail is not connected.
+
+**Connect**, as the ledger's user (the one running `jh serve`):
+
+```sh
+sudo -u ledger jh mail connect --account you@example.com
+```
+
+It prints an Executor link and code; open it in any browser and approve. The refresh
+token goes to that user's `~/.config/job-harness/mail.json` (mode 0600), never into the
+ledger, the output or a log. `--dry-run` writes a connection that answers every action
+without calling anyone, to try the gate first.
+
+**Call it** from the agent: `jh call mail --input '{"action":ACTION,"input":{...}}'`.
+`input` is the action's Executor fields; the account is always the connected one.
+
+| Actions | Runs |
+|---|---|
+| `gmail.search`, `gmail.readThread`, `gmail.readMessage`, `gmail.attachment`, `gmail.labels`, `gmail.draft`, `gmail.modify` (not `trash`), `calendar.agenda`, `calendar.calendars`, `calendar.freeBusy` | always |
+| `gmail.send`, `calendar.respond`, `calendar.createEvent` | only inside an owner window for the caller's chat session; need an `idempotency_key` |
+
+Outside a window a send is saved as a draft instead and the answer is `needs_owner`
+with the draft; an invitation answer or new event is not done. A repeated
+`idempotency_key` returns the recorded outcome; one whose outcome was never recorded
+answers `outcome_unknown` and is not tried again.
+
+**Owner windows.** The call names its chat session in `session`; `jh call` fills it in
+from `JOB_HARNESS_SESSION` or `HERMES_SESSION_ID` (Hermes sets it to the ACP session).
+Knowing a session id does not help: a window opens only through the owner socket,
+which believes one local user, checked with `SO_PEERCRED`:
+
+```sh
+jh --root /srv/ledger serve --bind unix:/run/job-harness/ledger/serve.sock \
+  --owner owner --owner-socket /run/job-harness/ledger/owner.sock
+```
+
+Give that user (`owner`, not the agent's) a shell, no password and only your own
+computer's key, with a forced command:
+
+```text
+# ~owner/.ssh/authorized_keys
+restrict,command="jh presence --socket /run/job-harness/ledger/owner.sock" ssh-ed25519 AAAA... you@laptop
+```
+
+`jh presence` accepts `open SESSION [SECONDS]` and `close SESSION` and nothing else.
+Then open the app with `jh open --ssh agent@server --owner owner@server`: before each
+message you send it opens a window for that session (`open SESSION 900`) and closes it
+when the turn ends. Windows last at most 15 minutes and live in `jh serve`'s memory,
+so a restart closes them. Cron jobs, phone chats and anything else the agent runs
+never open one: they get drafts. The socket directory must let the owner user reach
+`owner.sock` (for example mode 0751), while `serve.sock` stays 0660.
+
+The audit is in the ledger's event log as tool `mail_gate` (`jh call list_events`):
+each refusal, and for each allowed action a `begun` event before the call and its
+outcome after it, with recipients, subject or event, and session, but not the body.
+
 ## Update
 
 Re-run the installer on the server. It replaces the binary in place and, when

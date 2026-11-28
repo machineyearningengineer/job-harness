@@ -711,3 +711,119 @@ fn a_closed_stdout_ends_quietly() {
     assert!(out.status.success(), "{:?} {stderr}", out.status);
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
+
+/// The bot calls `jh serve` as itself; only the owner's login opens a window for the
+/// chat session it is in, and gated mail runs only inside it.
+#[cfg(unix)]
+#[test]
+fn gated_mail_runs_only_inside_an_owner_window_for_its_session() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    assert_eq!(output(run(&root, &["init"]))["ok"], true);
+    let installed = temp.path().join("installed");
+    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    let jh = |args: &[&str], env: &[(&str, &str)]| {
+        let mut command = Command::new(&installed);
+        command
+            .current_dir(temp.path())
+            .args(args)
+            .env("XDG_CONFIG_HOME", temp.path().join("server-config"))
+            .env_remove("HERMES_SESSION_ID")
+            .env_remove("SSH_ORIGINAL_COMMAND");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        output(command.output().unwrap())
+    };
+    let connected = jh(
+        &[
+            "mail",
+            "connect",
+            "--account",
+            "owner@example.invalid",
+            "--dry-run",
+        ],
+        &[],
+    );
+    assert_eq!(connected["ok"], true, "{connected}");
+    let (serve_sock, owner_sock) = (temp.path().join("s.sock"), temp.path().join("o.sock"));
+    let me = std::fs::metadata(temp.path()).unwrap().uid().to_string();
+    let mut server = Command::new(&installed)
+        .current_dir(temp.path())
+        .args(["--root", root.to_str().unwrap(), "serve", "--bind"])
+        .arg(format!("unix:{}", serve_sock.display()))
+        .args([
+            "--owner",
+            &me,
+            "--owner-socket",
+            owner_sock.to_str().unwrap(),
+        ])
+        .env("XDG_CONFIG_HOME", temp.path().join("server-config"))
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if owner_sock.exists() && serve_sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let remote = format!("unix:{}", serve_sock.display());
+    let send = r#"{"action":"gmail.send","idempotency_key":"k1","input":{"to":["a@example.invalid"],"body":"hi"}}"#;
+    let bot = |session: &str| {
+        jh(
+            &["call", "mail", "--input", send],
+            &[
+                ("JOB_HARNESS_REMOTE_URL", &remote),
+                ("HERMES_SESSION_ID", session),
+            ],
+        )
+    };
+    // No owner present: drafted, not sent.
+    let refused = bot("acp-1");
+    assert_eq!(refused["error"]["code"], "needs_owner", "{refused}");
+    assert_eq!(
+        refused["data"]["drafted"]["path"],
+        "tools.google.gmail.draft"
+    );
+    // The owner's forced command opens a window for acp-1 only.
+    let owner = owner_sock.to_str().unwrap();
+    let opened = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", "open acp-1 60")],
+    );
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(bot("cron-7")["error"]["code"], "needs_owner");
+    let sent = bot("acp-1");
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["data"]["result"]["path"], "tools.google.gmail.send");
+    let closed = jh(&["presence", "--socket", owner, "close", "acp-1"], &[]);
+    assert_eq!(closed["ok"], true, "{closed}");
+    let evil = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", "open acp-1; sh")],
+    );
+    assert_eq!(evil["ok"], false, "{evil}");
+    server.kill().unwrap();
+    let _ = server.wait();
+    // Every gated attempt is in the ledger.
+    let events = output(run(
+        &root,
+        &["call", "list_events", "--input", r#"{"limit":50}"#],
+    ));
+    let summaries: Vec<&str> = events["data"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tool"] == "mail_gate")
+        .map(|e| e["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(summaries.len(), 4, "{summaries:?}");
+    assert_eq!(
+        summaries
+            .iter()
+            .filter(|s| s.starts_with("refused"))
+            .count(),
+        2
+    );
+}

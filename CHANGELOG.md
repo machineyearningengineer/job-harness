@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Mail the agent can only ask for
+
+- **`mail` in `jh serve`:** Gmail and Google Calendar through Executor, with the credential held by the server's user (`jh mail connect --account EMAIL`, a device-code sign-in; `--dry-run` to try it). Reading, drafting and archiving always run; `gmail.send`, `calendar.respond` and `calendar.createEvent` run only inside an owner window for the caller's chat session, otherwise a send becomes a draft and the answer is `needs_owner`. Every gated attempt is recorded in the ledger (`mail_gate` events). Without a connection nothing changes.
+- **Owner windows:** `jh serve --owner USER --owner-socket PATH` believes only USER (checked with `SO_PEERCRED`) on that socket; `jh presence` is that user's SSH forced command (`open SESSION [SECONDS]`, `close SESSION`). `jh open --owner owner@server` makes the desktop app open a window for each chat turn you send and close it when the turn ends.
+
 ## 0.5.2 — Chat and the SSH link no longer hang
 
 - **Every chat turn ends:** `jh agent-host` logs a turn's end even when its prompt fails before reaching the agent (one that cannot start, for example). Each end names its turn, so a cancelled turn's late end no longer ends the next one. An attach that resumes past the host's latest event, or from another run of the host (`boot` in the attach answer), reports a gap, so the app stops waiting for a turn that a restart lost. A client that falls too far behind is disconnected and reattaches from its last event, instead of waiting on a feed that had stopped; each client's queue is bounded.
