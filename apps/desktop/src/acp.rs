@@ -504,6 +504,13 @@ pub fn stream_turn(
     {
         set_option(&agent, &session, id, model)?;
     }
+    // What you typed, told to the server through your own login before the agent
+    // sees it: only this lets a send you asked for here go out without a click.
+    if let Some(Err(err)) = tell_owner_said(&session, &opts.typed) {
+        let _ = tx.send(StreamEvent::Status(format!(
+            "Sending mail will need your click ({err})"
+        )));
+    }
     let mut feed = Feed::attach(&agent, &session, None)?;
     // The host runs the prompt; its end arrives on the feed, even after a reconnect,
     // named with this turn so a cancelled turn's late end is not taken for this one's.
@@ -564,6 +571,64 @@ pub fn stream_turn(
 /// names none).
 fn of_turn(event: &Value, turn: &Value) -> bool {
     event.get("end").is_none() || event["turn"].is_null() || event["turn"] == *turn
+}
+
+/// A mail or calendar ask waiting on the server, as its owner login lists it.
+pub struct MailAsk {
+    pub id: String,
+    /// The button: Send, Answer or Create.
+    pub verb: &'static str,
+    /// What it will send, from the server.
+    pub preview: String,
+    /// Why it did not go straight from your chat message.
+    pub reason: String,
+    pub age_seconds: u64,
+    /// How many others wait behind it.
+    pub more: usize,
+}
+
+/// The newest ask waiting for you, through your own login (`--owner`), never through
+/// the agent's connection. `None` without `--owner` or when nothing waits.
+pub fn next_ask() -> Option<MailAsk> {
+    let pending = crate::ssh::tunnel()?.owner("pending")?.ok()?;
+    let asks = pending["asks"].as_array()?;
+    let ask = asks.first()?;
+    Some(MailAsk {
+        id: ask["id"].as_str()?.to_owned(),
+        verb: match ask["action"].as_str() {
+            Some("gmail.send") => "Send",
+            Some("calendar.respond") => "Answer",
+            _ => "Create",
+        },
+        preview: ask["preview"].as_str().unwrap_or_default().to_owned(),
+        reason: ask["reason"].as_str().unwrap_or_default().to_owned(),
+        age_seconds: ask["asked_seconds_ago"].as_u64().unwrap_or_default(),
+        more: asks.len() - 1,
+    })
+}
+
+/// Relay what the owner typed in `session` through the owner login; a prompt the app
+/// wrote still replaces what they typed before. `None` without `--owner`.
+fn tell_owner_said(session: &str, typed: &str) -> Option<Result<(), String>> {
+    use base64::Engine as _;
+    let tunnel = crate::ssh::tunnel()?;
+    let typed = match typed.trim() {
+        "" => "(nothing typed)",
+        typed => typed,
+    };
+    let text: String = typed.chars().take(8000).collect();
+    let text = base64::engine::general_purpose::STANDARD.encode(text);
+    Some(tunnel.owner(&format!("said {session} {text}"))?.map(|_| ()))
+}
+
+/// Approve (run) or discard one ask, as the owner.
+pub fn answer_ask(id: &str, approve: bool) -> Result<(), String> {
+    let tunnel = crate::ssh::tunnel().ok_or("Not connected to a server")?;
+    let words = format!("{} {id}", if approve { "approve" } else { "discard" });
+    tunnel
+        .owner(&words)
+        .ok_or("This window has no owner login (--owner)")?
+        .map(|_| ())
 }
 
 fn text_of(content: &Value) -> String {

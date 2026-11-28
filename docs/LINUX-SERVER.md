@@ -215,6 +215,103 @@ one JSON object per line on the socket:
 The Hermes gateway's own WebSocket protocol could be added later as another way in;
 ACP covers chat today.
 
+## Mail and calendar the agent can only ask for
+
+An agent in remote mode can be given Gmail and Google Calendar without being able to
+send anything itself. `jh serve` holds the credential and offers one tool, `mail`. What
+reaches other people runs only when **you** asked for it: in a desktop chat message you
+typed, or by approving that exact ask, both through a login the agent cannot use. Every
+ask and outcome is recorded in the ledger. It goes through
+[Executor](https://executor.sh), which links your Google accounts; nothing changes on
+a server where mail is not connected.
+
+**Connect**, as the ledger's user (the one running `jh serve`):
+
+```sh
+sudo -u ledger jh mail connect --account you@example.com
+```
+
+It prints an Executor link and code; open it in any browser and approve. The refresh
+token goes to that user's `~/.config/job-harness/mail.json` (mode 0600), never into the
+ledger, the output or a log. `--dry-run` writes a connection that answers every action
+without calling anyone, to try the gate first.
+
+**Call it** from the agent: `jh call mail --input '{"action":ACTION,"input":{...}}'`.
+`input` is the action's Executor fields; the account is always the connected one, and an
+action that writes takes only its own fields (no `from` alias, no other calendar).
+
+| Actions | Runs |
+|---|---|
+| `gmail.search`, `gmail.readThread`, `gmail.readMessage`, `gmail.attachment`, `gmail.labels`, `gmail.draft`, `gmail.modify` (no trash or spam), `calendar.agenda`, `calendar.calendars`, `calendar.freeBusy` | always |
+| `gmail.send`, `calendar.respond`, `calendar.createEvent` | only when your own chat message asked for it, else kept as an ask for you; need an `idempotency_key` |
+
+**Asked in chat.** Before each message you type reaches the agent, the app hands its text
+to the server through the owner login (`said SESSION TEXT`, below); `jh call` names the
+chat session from `HERMES_SESSION_ID` or `JOB_HARNESS_SESSION`. A gated action then runs
+at once, with no click, only if your latest message in that session, from the last 10
+minutes and not used for anything else yet:
+
+- asks for it in words: send, reply, respond or email (not as a noun: "the email from
+  Jane" asks for nothing); accept, rsvp or confirm; decline; maybe; book, schedule,
+  create, invite or add;
+- has no word holding it back or making it a question: not, no, never, any "n't",
+  wait, hold, later, draft, without, unless, should, shall, would, whether, if;
+- names everyone it reaches: each recipient, cc, bcc and attendee by its whole address; a
+  reply's sender may instead be named by name or company; an invitation by its
+  organizer or a word of its title.
+
+Each message lets one action run. Text you pasted or quoted, prompts the app writes,
+cron jobs and phone chats never count. Anything else becomes an ask, and its card says
+why it needed your click (for example "eve@example.com is not named in your message").
+
+A gated call that does not run answers `needs_owner` with the ask's id, preview and the
+reason (`why_ask`); a send is also saved as a draft. A send names everyone it reaches (`to`, `cc`, `bcc`; a reply too, and no
+`replyAll`), and an invitation answer is shown with the event as your calendar has it. The same `idempotency_key` is the same ask (no second draft), and once you have
+answered it returns the recorded outcome. One whose outcome was never recorded answers
+`outcome_unknown` and is not tried again. Asking, approving and discarding run one at a
+time. At most 20 asks wait, for an hour, in `jh serve`'s memory: a restart or the hour
+drops them (a send's draft stays in Gmail).
+
+**Answering asks.** Only the owner socket can, and it believes one local user, checked
+with `SO_PEERCRED`:
+
+```sh
+jh --root /srv/ledger serve --bind unix:/run/job-harness/ledger/serve.sock \
+  --owner owner --owner-socket /run/job-harness/ledger/owner.sock
+```
+
+When `jh serve` is in the owner user's group (systemd `SupplementaryGroups=owner`),
+`owner.sock` is 0660 in that group, so nobody else can even connect; otherwise it is 0666.
+Give that user (`owner`, not the agent's) a shell, no password and only your own
+computer's key, with a forced command:
+
+```text
+# ~owner/.ssh/authorized_keys
+restrict,from="YOUR.COMPUTER.IP",command="jh presence --socket /run/job-harness/ledger/owner.sock" ssh-ed25519 AAAA... you@laptop
+```
+
+`jh presence` accepts `pending`, `approve ID`, `discard ID` and `said SESSION BASE64`
+and nothing else. The app logs in as the owner with a key of its own, made on first use
+at `~/Library/Application Support/Job Harness/owner_ed25519` (`~/.config/job-harness/`
+on Linux): put its `.pub` in that line, not a key anything else on your computer uses.
+Open the app with `jh open --ssh agent@server --owner owner@server`: when a chat turn ends it
+lists the asks through that login and shows the newest in its own card, recipients and
+subject first and the body below, exactly as it will be sent; **Send** (or Answer,
+Create) runs it, Discard drops it, and the next one follows. The agent's own permission
+prompts cannot replace or close that card. Asks from cron jobs or phone chats show after
+your next chat turn. The socket directory must let the owner user reach `owner.sock`
+(for example mode 0751), while `serve.sock` stays 0660.
+
+Never forward your SSH agent to the agent's login (`AllowAgentForwarding no` for it in
+`sshd_config`; the app passes `ForwardAgent=no`): with your agent, the agent's user could
+log in as the owner. `from=` stops that too.
+
+The audit is in the ledger's event log as tool `mail_gate` (`jh call list_events`): each
+ask with its full request, and for each one that runs a `begun:` event before the call
+(saying "approved" or quoting the chat message that asked) and its outcome after it (or
+`discarded`); drafts and mailbox changes the agent makes
+itself are recorded too.
+
 ## Update
 
 Re-run the installer on the server. It replaces the binary in place and, when
@@ -224,7 +321,7 @@ Re-run the installer on the server. It replaces the binary in place and, when
 curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/job-harness/main/scripts/get.sh | sh
 ```
 
-Pin a version with `JOB_HARNESS_VERSION=v0.5.2` before `sh`. If a ledger and the
+Pin a version with `JOB_HARNESS_VERSION=v0.6.0` before `sh`. If a ledger and the
 binary disagree on format, every command says which version the ledger needs and
 how to install it; there is no automatic conversion. Ledgers that still keep
 `applications/operations/state.json` need job-harness 0.2.x.

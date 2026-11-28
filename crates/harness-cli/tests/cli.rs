@@ -711,3 +711,145 @@ fn a_closed_stdout_ends_quietly() {
     assert!(out.status.success(), "{:?} {stderr}", out.status);
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
+
+/// The bot calls `jh serve` as itself; only the owner's login opens a window for the
+/// chat session it is in, and gated mail runs only inside it.
+#[cfg(unix)]
+#[test]
+fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    assert_eq!(output(run(&root, &["init"]))["ok"], true);
+    let installed = temp.path().join("installed");
+    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    let jh = |args: &[&str], env: &[(&str, &str)]| {
+        let mut command = Command::new(&installed);
+        command
+            .current_dir(temp.path())
+            .args(args)
+            .env("XDG_CONFIG_HOME", temp.path().join("server-config"))
+            .env_remove("SSH_ORIGINAL_COMMAND")
+            .env_remove("HERMES_SESSION_ID")
+            .env_remove("JOB_HARNESS_SESSION");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        output(command.output().unwrap())
+    };
+    let connected = jh(
+        &[
+            "mail",
+            "connect",
+            "--account",
+            "owner@example.invalid",
+            "--dry-run",
+        ],
+        &[],
+    );
+    assert_eq!(connected["ok"], true, "{connected}");
+    let (serve_sock, owner_sock) = (temp.path().join("s.sock"), temp.path().join("o.sock"));
+    let me = std::fs::metadata(temp.path()).unwrap().uid().to_string();
+    let mut server = Command::new(&installed)
+        .current_dir(temp.path())
+        .args(["--root", root.to_str().unwrap(), "serve", "--bind"])
+        .arg(format!("unix:{}", serve_sock.display()))
+        .args([
+            "--owner",
+            &me,
+            "--owner-socket",
+            owner_sock.to_str().unwrap(),
+        ])
+        .env("XDG_CONFIG_HOME", temp.path().join("server-config"))
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if owner_sock.exists() && serve_sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let remote = format!("unix:{}", serve_sock.display());
+    let send = r#"{"action":"gmail.send","idempotency_key":"k1","input":{"to":["a@example.invalid"],"subject":"Hi","body":"hi"}}"#;
+    let bot = || {
+        jh(
+            &["call", "mail", "--input", send],
+            &[("JOB_HARNESS_REMOTE_URL", &remote)],
+        )
+    };
+    // The agent (a cron run, a chat, a terminal: all the same) only asks: drafted.
+    let asked = bot();
+    assert_eq!(asked["error"]["code"], "needs_owner", "{asked}");
+    assert_eq!(asked["data"]["drafted"]["path"], "tools.google.gmail.draft");
+    let ask = asked["data"]["ask"].as_str().unwrap().to_owned();
+    // The owner's forced command lists it with what it would send, and approves it.
+    let owner = owner_sock.to_str().unwrap();
+    let pending = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", "pending")],
+    );
+    let preview = pending["data"]["asks"][0]["preview"].as_str().unwrap();
+    assert!(preview.contains("To: a@example.invalid"), "{pending}");
+    let evil = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", &format!("approve {ask}; sh"))],
+    );
+    assert_eq!(evil["ok"], false, "{evil}");
+    let sent = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", &format!("approve {ask}"))],
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["data"]["result"]["path"], "tools.google.gmail.send");
+    // The agent's retry learns the outcome and sends nothing more.
+    assert_eq!(bot()["data"]["replayed"], true);
+    let again = jh(&["presence", "--socket", owner, "approve", &ask], &[]);
+    assert_eq!(again["error"]["code"], "not_found", "{again}");
+    // What the owner typed in a chat, relayed by their login, sends once with no click.
+    let typed = "c2VuZCBhIGhpIHRvIGFAZXhhbXBsZS5pbnZhbGlk"; // "send a hi to a@example.invalid"
+    let heard = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", &format!("said acp-1 {typed}"))],
+    );
+    assert_eq!(heard["ok"], true, "{heard}");
+    let in_chat = |key: &str| {
+        jh(
+            &["call", "mail", "--input", &send.replace("k1", key)],
+            &[
+                ("JOB_HARNESS_REMOTE_URL", &remote),
+                ("HERMES_SESSION_ID", "acp-1"),
+            ],
+        )
+    };
+    let sent = in_chat("k2");
+    assert_eq!(sent["ok"], true, "{sent}");
+    // The same message, replayed for another send, only asks.
+    let replayed = in_chat("k3");
+    assert_eq!(replayed["error"]["code"], "needs_owner", "{replayed}");
+    server.kill().unwrap();
+    let _ = server.wait();
+    // Every gated attempt is in the ledger.
+    let events = output(run(
+        &root,
+        &["call", "list_events", "--input", r#"{"limit":50}"#],
+    ));
+    let summaries: Vec<&str> = events["data"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tool"] == "mail_gate")
+        .map(|e| e["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(summaries.len(), 6, "{summaries:?}");
+    assert!(
+        summaries
+            .iter()
+            .any(|s| s.starts_with("asked in chat: \"send a hi to a@example.invalid\", begun"))
+    );
+    assert!(
+        summaries
+            .iter()
+            .any(|s| s.starts_with("asked: gmail.send To: a@example.invalid"))
+    );
+    assert!(summaries.iter().any(|s| s.starts_with("done: gmail.send")));
+}

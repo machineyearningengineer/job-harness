@@ -27,6 +27,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Tunnel {
     target: String,
     identity: Option<PathBuf>,
+    /// The owner's login on the server (`--owner`), which lists and approves the
+    /// agent's mail and calendar asks; the agent's own login cannot.
+    owner: Option<String>,
     /// The server sockets to forward, in order; one with a `$` is expanded by the
     /// server's shell once.
     sockets: Mutex<Vec<String>>,
@@ -64,6 +67,7 @@ pub const AGENTS_SOCKET: &str = "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/job-harn
 pub fn open(
     target: String,
     identity: Option<PathBuf>,
+    owner: Option<String>,
     sockets: Vec<String>,
 ) -> std::io::Result<&'static Arc<Tunnel>> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -74,6 +78,7 @@ pub fn open(
     let tunnel = Arc::new(Tunnel {
         target,
         identity,
+        owner,
         sockets: Mutex::new(sockets),
         dir,
         state: Mutex::new(State {
@@ -88,6 +93,42 @@ pub fn open(
     let supervised = tunnel.clone();
     std::thread::spawn(move || supervised.supervise());
     Ok(tunnel)
+}
+
+/// The owner login's key, made on first use: `owner_ed25519` (0600) beside the app's
+/// state, its `.pub` for the server's owner login. Only the app uses it, so a key the
+/// agent's login or anything else holds cannot answer for the owner.
+pub fn owner_key() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("No HOME")?;
+    let dir = PathBuf::from(home).join(if cfg!(target_os = "macos") {
+        "Library/Application Support/Job Harness"
+    } else {
+        ".config/job-harness"
+    });
+    let key = dir.join("owner_ed25519");
+    if key.exists() {
+        return Ok(key);
+    }
+    std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let made = Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "job-harness owner",
+            "-f",
+        ])
+        .arg(&key)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|err| format!("Could not run ssh-keygen: {err}"))?;
+    if !made.success() {
+        return Err("ssh-keygen could not make the owner key".into());
+    }
+    Ok(key)
 }
 
 /// Make `dir` 0700 in one step, or fail: never use one someone else prepared. One left
@@ -159,7 +200,16 @@ impl Tunnel {
     fn ssh(&self) -> Command {
         let mut command = Command::new("ssh");
         command.arg("-S").arg(self.control());
-        command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+        // No agent on the server: a forwarded agent would let the agent's user log in
+        // with this key, including as the owner.
+        command.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ForwardAgent=no",
+        ]);
         if let Some(identity) = &self.identity {
             command
                 .args(["-o", "IdentitiesOnly=yes", "-i"])
@@ -174,6 +224,69 @@ impl Tunnel {
         let mut command = self.ssh();
         command.args(["-T", &self.target, "--", remote]);
         command
+    }
+
+    /// Ask the server, as the owner's login, `pending`, `approve ID`, `discard ID` or
+    /// `said SESSION TEXT` (its forced command takes nothing else) and return its
+    /// answer's data. A login
+    /// of its own each time: rare, and nothing is left running. `None` without
+    /// `--owner`.
+    pub fn owner(&self, words: &str) -> Option<Result<serde_json::Value, String>> {
+        let owner = self.owner.as_ref()?;
+        let mut command = Command::new("ssh");
+        command.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]);
+        // Its own key, used for nothing else: the server's owner login takes only it.
+        let identity = match owner_key() {
+            Ok(identity) => identity,
+            Err(err) => return Some(Err(err)),
+        };
+        command
+            .args(["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i"])
+            .arg(identity)
+            .args(["-T", owner, "--", words])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => return Some(Err(format!("Could not run ssh: {err}"))),
+        };
+        // Read while it runs (a long list would fill a pipe nobody reads); an approval
+        // waits for the send itself, and a dead link ends ssh by its keepalives.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let output = match rx.recv_timeout(Duration::from_secs(180)) {
+            Ok(Ok(output)) => output,
+            Ok(Err(err)) => return Some(Err(format!("Could not run ssh: {err}"))),
+            Err(_) => return Some(Err(format!("{owner} did not answer"))),
+        };
+        let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Some(Err(format!("{owner} did not answer: {why}")));
+        };
+        Some(if reply["ok"] == true {
+            Ok(reply["data"].clone())
+        } else {
+            Err(reply["error"]["message"]
+                .as_str()
+                .unwrap_or("refused")
+                .to_owned())
+        })
     }
 
     /// Forward `local` (removed first if stale) to the server's Unix socket.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0 — Mail the agent can only ask for
+
+- **`mail` in `jh serve`:** Gmail and Google Calendar through Executor, with the credential held by the server's user (`jh mail connect --account EMAIL`, a device-code sign-in; `--dry-run` to try it). Reading, drafting and archiving always run. `gmail.send`, `calendar.respond` and `calendar.createEvent` run only when the owner asked for them: in the chat message they just typed (relayed by the app through the owner login, plainly asking for that action and naming everyone it reaches, once per message), or by approving the ask it otherwise becomes (a send is also saved as a draft) answered `needs_owner` with the reason. Writes take only their own fields. Every ask, approval and outcome is recorded in the ledger (`mail_gate` events). Without a connection nothing changes.
+- **The owner approves the exact ask:** `jh serve --owner USER --owner-socket PATH` believes only USER (checked with `SO_PEERCRED`) on that socket; `jh presence` is that user's SSH forced command (`pending`, `approve ID`, `discard ID`, `said SESSION BASE64`). With the owner's group the socket is 0660 in it. `jh open --owner owner@server` makes the desktop app relay each typed message and show the newest ask after a chat turn, in its own card with what it will send and why it needed a click; the agent's permission prompts cannot replace it. The app uses its own key for that login (`owner_ed25519`, made on first use).
+
 ## 0.5.3 — The board opens in under a second
 
 - **Reading a large ledger is ~10× faster:** every board read parses each record's dates, and each parse compiled three regular expressions; the patterns are now compiled once. Records are read straight from the `applications/` listing instead of re-resolving every path. On a synthetic 1,500-record ledger, `bootstrap` and `review_queue` each drop from ~500 ms to ~40 ms.

@@ -91,6 +91,7 @@ fn ssh_target(args: &[String]) -> Option<std::io::Result<WorkspaceTarget>> {
         ssh::open(
             target,
             owned("--identity").map(PathBuf::from),
+            owned("--owner"),
             vec![
                 owned("--socket").unwrap_or_else(|| ssh::LEDGER_SOCKET.into()),
                 owned("--agents-socket").unwrap_or_else(|| ssh::AGENTS_SOCKET.into()),

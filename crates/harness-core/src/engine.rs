@@ -69,6 +69,42 @@ impl Engine {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    /// Append an event for an action no ledger tool performs itself (a gated mail
+    /// send through `jh serve`), unless `key` is already recorded: then its result is
+    /// returned and nothing is written. A key recorded by another tool is a conflict.
+    pub fn record_external(
+        &self,
+        tool: &str,
+        key: &str,
+        request: &Value,
+        result: &Value,
+    ) -> Result<Option<Value>> {
+        let _guard = storage::WorkspaceLock::acquire(&self.root, true)?;
+        let mut state = self.load_state()?;
+        self.recover(&mut state)?;
+        let request_sha256 = domain::digest(&domain::encoded(request)?);
+        if let Some(prior) = external_event(&state, tool, key)? {
+            // The same key for another request is refused, never taken as its outcome.
+            let same = state["events"].as_array().into_iter().flatten().any(|e| {
+                e["idempotency_key"] == key && e["request_sha256"] == request_sha256.as_str()
+            });
+            if !same {
+                return Err(Error::new(
+                    "idempotency_conflict",
+                    "Idempotency key already used for another request; choose a new key",
+                ));
+            }
+            return Ok(Some(prior));
+        }
+        state["events"].as_array_mut().unwrap().push(json!({"idempotency_key":key,"request_sha256":request_sha256,"tool":tool,"at":domain::now(),"run_id":null,"result":result}));
+        crate::state::save(&self.root, &state)?;
+        Ok(None)
+    }
+    /// The result recorded under `key` by [`Engine::record_external`], if any.
+    pub fn recorded_external(&self, tool: &str, key: &str) -> Result<Option<Value>> {
+        let _guard = storage::WorkspaceLock::acquire(&self.root, false)?;
+        external_event(&self.load_state()?, tool, key)
+    }
     pub fn call(&self, tool: &str, arguments: &Value) -> Value {
         self.call_enveloped(tool, || self.call_result(tool, arguments))
     }
@@ -638,6 +674,21 @@ if let Some(v)=e["result"].get("record"){event["record_path"]=v.clone();}event})
 /// Resolve a workspace root and refuse it unless every host pin lists it. Every
 /// path that opens a workspace (Engine::open and the CLI's root selection) goes
 /// through here. A root that does not exist yet is checked as an absolute path.
+fn external_event(state: &Value, tool: &str, key: &str) -> Result<Option<Value>> {
+    match state["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["idempotency_key"] == key)
+    {
+        Some(event) if event["tool"] == tool => Ok(Some(event["result"].clone())),
+        Some(_) => Err(Error::new(
+            "idempotency_conflict",
+            "Idempotency key already used by another tool; choose a new key",
+        )),
+        None => Ok(None),
+    }
+}
 pub fn pinned_root(root: &Path) -> Result<PathBuf> {
     let root = fs::canonicalize(root).or_else(|_| std::path::absolute(root))?;
     for (pin, required) in workspace_pin_files() {

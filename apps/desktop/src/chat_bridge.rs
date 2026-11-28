@@ -91,6 +91,10 @@ pub struct AgentOptions {
     pub fast_mode: bool,
     /// When true on macOS, spawns `caffeinate -di -w <pid>` only for the duration of an active turn.
     pub keep_awake: bool,
+    /// What the owner typed for this turn, empty for a prompt the app wrote. Only this
+    /// can let a send they asked for go out without a click.
+    #[serde(skip)]
+    pub typed: String,
     /// Ephemeral per-chat session key rotated on New Chat so fresh threads start clean.
     #[serde(skip)]
     pub session_name: Option<String>,

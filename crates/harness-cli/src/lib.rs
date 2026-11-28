@@ -141,6 +141,26 @@ enum Command {
         /// unix:PATH; the socket's file permissions decide who may call.
         #[arg(long)]
         bind: String,
+        /// The owner's login (user name or uid): only it, on --owner-socket, may
+        /// relay what the owner typed in chat or approve the `mail` tool's asks (send,
+        /// answer an invitation, book).
+        #[arg(long, requires = "owner_socket")]
+        owner: Option<String>,
+        #[arg(long, requires = "owner")]
+        owner_socket: Option<PathBuf>,
+    },
+    /// Gmail and Calendar for `jh serve`'s `mail` tool, through Executor.
+    Mail {
+        #[command(subcommand)]
+        action: MailCmd,
+    },
+    /// The owner login's SSH forced command: relay `pending`, `approve ID`, `discard ID`
+    /// or `said SESSION BASE64` (from SSH_ORIGINAL_COMMAND, else the arguments) to `jh
+    /// serve`'s owner socket.
+    Presence {
+        #[arg(long)]
+        socket: PathBuf,
+        words: Vec<String>,
     },
     /// Run a bounded local-tool loop with a local or remote compatible model.
     Agent {
@@ -188,6 +208,11 @@ enum Command {
         /// `jh service install-agents` makes).
         #[arg(long)]
         agents_socket: Option<String>,
+        /// The owner's login on the server (owner@server), through the app's own key:
+        /// what you type there lets a send, invitation answer or booking you asked for
+        /// run; anything else is shown as an ask that runs only when you approve it.
+        #[arg(long)]
+        owner: Option<String>,
     },
     /// Keep ACP agents (Agent Client Protocol on stdio) running for the desktop app's
     /// chat, on a Unix socket only this user can reach. Turns go on while no app is
@@ -200,6 +225,19 @@ enum Command {
         /// repeatable.
         #[arg(long = "agent", required = true)]
         agents: Vec<String>,
+    },
+}
+#[derive(Subcommand)]
+enum MailCmd {
+    /// Run as the server's user: sign in to Executor in a browser (device code) and
+    /// keep the credential in ~/.config/job-harness/mail.json, owner-only.
+    Connect {
+        /// The one mailbox the tool may use.
+        #[arg(long)]
+        account: String,
+        /// Answer every action without calling anyone, to try the gate.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 #[derive(Subcommand)]
@@ -519,14 +557,42 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             identity,
             socket,
             agents_socket,
+            owner,
         } => {
             return Ok(Some(success(server::open(
                 &ssh,
                 identity.as_deref(),
                 socket.as_deref(),
                 agents_socket.as_deref(),
+                owner.as_deref(),
             )?)));
         }
+        Command::Mail {
+            action: MailCmd::Connect { account, dry_run },
+        } => {
+            let connected = job_harness_protocol::mail::connect(&account, dry_run)
+                .await
+                .map_err(|err| HarnessError::new("mail_connect_failed", err.to_string()))?;
+            return Ok(Some(success(connected)));
+        }
+        #[cfg(unix)]
+        Command::Presence { socket, words } => {
+            let words = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_else(|_| words.join(" "));
+            let reply = job_harness_protocol::owner::relay(&socket, &words)
+                .map_err(|err| HarnessError::new("owner_refused", err.to_string()))?;
+            if reply["ok"] != true {
+                let error = &reply["error"];
+                let code = error["code"].as_str().unwrap_or("owner_refused");
+                let why = error["message"]
+                    .as_str()
+                    .or(error.as_str())
+                    .unwrap_or("refused");
+                return Err(HarnessError::new(code, why).into());
+            }
+            return Ok(Some(success(reply["data"].clone())));
+        }
+        #[cfg(not(unix))]
+        Command::Presence { .. } => anyhow::bail!("jh presence needs Unix sockets"),
         #[cfg(unix)]
         Command::AgentHost { socket, agents } => {
             let agents = job_harness_protocol::agent_host::parse_agents(&agents)?;
@@ -656,8 +722,15 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             Cv::Build { content, output } => job_harness_core::cv::build(&root, &content, &output)?,
             Cv::Validate { .. } => unreachable!(),
         },
-        Command::Serve { bind } => {
-            job_harness_protocol::remote::serve(&root, &bind).await?;
+        Command::Serve {
+            bind,
+            owner,
+            owner_socket,
+        } => {
+            let owner = owner
+                .zip(owner_socket)
+                .map(|(user, socket)| job_harness_protocol::remote::Owner { user, socket });
+            job_harness_protocol::remote::serve(&root, &bind, owner).await?;
             return Ok(None);
         }
         Command::Agent {
@@ -782,6 +855,8 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         | Command::ConfigSchema { .. }
         | Command::Configure { .. }
         | Command::Open { .. }
+        | Command::Mail { .. }
+        | Command::Presence { .. }
         | Command::AgentHost { .. }
         | Command::Service { .. } => {
             unreachable!()
