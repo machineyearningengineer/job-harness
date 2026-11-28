@@ -1,13 +1,23 @@
 //! Parse historical ISO input forms. Clocks and current time belong to the host.
 use crate::{HarnessError as Error, Result};
+use regex::Regex;
+use std::sync::LazyLock;
+
+// Compiled once: pipeline builds parse every record's dates.
+static DATE_RX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}-?W\d{2}(?:-?\d)?)(?:.(.*))?$").unwrap()
+});
+static OFFSET_RX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2})(?:[.,]\d+)?)?$").unwrap()
+});
+static TIME_RX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?(?:[.,](\d+))?$").unwrap());
 
 /// Accept ISO forms historically admitted by datetime.fromisoformat, including
 /// basic dates, week dates, a space separator, short times and offset seconds.
 pub fn iso_datetime(value: &str) -> Result<(chrono::NaiveDateTime, Option<chrono::FixedOffset>)> {
     use chrono::{FixedOffset, NaiveDate, NaiveTime};
-    let date_pattern =
-        regex::Regex::new(r"^(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}-?W\d{2}(?:-?\d)?)(?:.(.*))?$").unwrap();
-    let caps = date_pattern
+    let caps = DATE_RX
         .captures(value)
         .ok_or_else(|| Error::new("invalid_arguments", "ISO date or datetime required"))?;
     let mut date_text = caps[1].to_owned();
@@ -36,9 +46,7 @@ pub fn iso_datetime(value: &str) -> Result<(chrono::NaiveDateTime, Option<chrono
         time_text.pop();
         offset = FixedOffset::east_opt(0);
     } else {
-        let pattern =
-            regex::Regex::new(r"([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2})(?:[.,]\d+)?)?$").unwrap();
-        if let Some(c) = pattern.captures(&time_text) {
+        if let Some(c) = OFFSET_RX.captures(&time_text) {
             let start = c.get(0).unwrap().start();
             let hour = c[2].parse::<i32>().unwrap_or(100);
             let minute = c
@@ -60,9 +68,7 @@ pub fn iso_datetime(value: &str) -> Result<(chrono::NaiveDateTime, Option<chrono
             time_text.truncate(start);
         }
     }
-    let time_pattern =
-        regex::Regex::new(r"^(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?(?:[.,](\d+))?$").unwrap();
-    let c = time_pattern
+    let c = TIME_RX
         .captures(&time_text)
         .ok_or_else(|| Error::new("invalid_arguments", "Invalid ISO time"))?;
     let hour = c[1].parse::<u32>().unwrap_or(100);

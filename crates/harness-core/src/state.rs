@@ -145,6 +145,20 @@ fn open_connection(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// SQLite's `-wal`/`-shm`/`-journal` files and the workspace lock change on every
+/// read. A change watcher must not count them, or each reload it triggers triggers
+/// the next. A write still changes the database itself when it is checkpointed.
+pub fn is_read_side_effect(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    name == ".lock"
+        || ["-wal", "-shm", "-journal"]
+            .iter()
+            .any(|s| name.ends_with(s))
+}
+
 pub fn init(root: &Path) -> Result<()> {
     let empty = json!({"schema_version":1,"runs":{},"attempts":{},"events":[]});
     save(root, &empty)?;
@@ -619,6 +633,26 @@ pub fn save(root: &Path, value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_touch_only_files_a_watcher_ignores() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path()).unwrap();
+        let ops = dir.path().join("applications/operations");
+        let before: BTreeSet<_> = fs::read_dir(&ops)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let _lock = storage::WorkspaceLock::acquire(dir.path(), false).unwrap();
+        load_for_read(dir.path()).unwrap();
+        for entry in fs::read_dir(&ops).unwrap() {
+            let path = entry.unwrap().path();
+            if !before.contains(path.file_name().unwrap()) {
+                assert!(is_read_side_effect(&path), "{}", path.display());
+            }
+        }
+        assert!(!is_read_side_effect(&ops.join("harness.sqlite")));
+        assert!(!is_read_side_effect(Path::new("applications/acme.md")));
+    }
     #[test]
     fn bundled_sqlite_is_past_the_open_close_deadlock() {
         // `jh serve` opens a connection per call; SQLite 3.51.0 and 3.51.1 deadlock

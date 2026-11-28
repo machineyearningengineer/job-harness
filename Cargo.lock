@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "job-harness"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "job-harness-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "base64",
  "chrono",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "job-harness-dev"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "job-harness-domain"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chrono",
  "regex",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "job-harness-protocol"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "axum",

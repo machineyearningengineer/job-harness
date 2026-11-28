@@ -28,6 +28,9 @@ pub struct UiState {
     pub agent: AgentOptions,
     /// Fast mode by workspace (`WorkspaceTarget::key`), so each window keeps its own.
     pub fast_mode: BTreeMap<String, bool>,
+    /// The server's own name for each remote workspace, so the next launch shows it
+    /// from the first frame instead of the tunnel's.
+    pub remote_labels: BTreeMap<String, String>,
     pub last_seen_activity_at: Option<String>,
 }
 
@@ -46,6 +49,7 @@ impl Default for UiState {
             agent_kind: None,
             agent: AgentOptions::default(),
             fast_mode: BTreeMap::new(),
+            remote_labels: BTreeMap::new(),
             last_seen_activity_at: None,
         }
     }
@@ -76,18 +80,21 @@ impl UiState {
             .unwrap_or_default()
     }
 
-    /// Other workspaces' fast mode, as saved by their windows, survives this window's save.
-    fn keep_fast_modes_of(mut self, on_disk: Self) -> Self {
+    /// Other workspaces' entries, as saved by their windows, survive this window's save.
+    fn keep_other_workspaces_of(mut self, on_disk: Self) -> Self {
         let mut all = on_disk.fast_mode;
         all.append(&mut self.fast_mode);
         self.fast_mode = all;
+        let mut labels = on_disk.remote_labels;
+        labels.append(&mut self.remote_labels);
+        self.remote_labels = labels;
         self
     }
 
     /// Atomic write (temp file + rename) so a crash never leaves a half-written file.
     pub fn save(&self) -> Result<()> {
         let path = Self::path().context("No home directory")?;
-        let state = self.clone().keep_fast_modes_of(Self::load());
+        let state = self.clone().keep_other_workspaces_of(Self::load());
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -120,11 +127,11 @@ mod tests {
             fast_mode: [(key.to_owned(), fast)].into(),
             ..UiState::default()
         };
-        let disk = on("Remote (a)", true).keep_fast_modes_of(UiState::default());
-        let disk = on("Remote (b)", false).keep_fast_modes_of(disk);
+        let disk = on("Remote (a)", true).keep_other_workspaces_of(UiState::default());
+        let disk = on("Remote (b)", false).keep_other_workspaces_of(disk);
         assert_eq!(disk.fast_mode.get("Remote (a)"), Some(&true));
         assert_eq!(disk.fast_mode.get("Remote (b)"), Some(&false));
-        let disk = on("Remote (a)", false).keep_fast_modes_of(disk);
+        let disk = on("Remote (a)", false).keep_other_workspaces_of(disk);
         assert_eq!(disk.fast_mode.get("Remote (a)"), Some(&false));
     }
 }
