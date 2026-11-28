@@ -3810,7 +3810,10 @@ impl JobHarnessApp {
     }
 
     fn health_color(&self) -> gpui::Rgba {
-        if !self.snapshot.healthy {
+        // Grey until the first read: an empty board is not yet known to be healthy.
+        if self.loading {
+            theme::text_muted()
+        } else if !self.snapshot.healthy {
             theme::rose_text()
         } else if !self.runtime.is_ready() || self.snapshot.unfinished_runs > 0 {
             theme::amber_accent()
