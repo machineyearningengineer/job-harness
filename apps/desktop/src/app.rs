@@ -4601,7 +4601,14 @@ impl JobHarnessApp {
     fn render_chat_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let input_active = self.active_input == ActiveInput::Chat;
         let agent_pop_open = self.active_popover == ActivePopover::Agent;
-        let model_badge = self.active_model_badge();
+        // Room left beside the agent name and the header icons, at about 7.5 px a character:
+        // GPUI clips a shrunk flex child's text without its ellipsis, so cut it here.
+        let badge_chars = if self.chat_fullscreen {
+            40
+        } else {
+            ((self.chat_width - 195.0) / 7.5).clamp(6.0, 40.0) as usize
+        };
+        let model_badge = truncate_end(&self.active_model_badge(), badge_chars);
         let placeholder = if self.streaming {
             "Send a follow-up…".to_owned()
         } else if let Some((company, _)) = &self.attached_role {
