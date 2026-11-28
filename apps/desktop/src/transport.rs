@@ -25,6 +25,13 @@ pub enum WorkspaceTarget {
 }
 
 impl WorkspaceTarget {
+    /// Names this workspace across launches: its folder, or the server it is reached through.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Local(p) => p.display().to_string(),
+            Self::Remote { .. } => self.label(),
+        }
+    }
     pub fn label(&self) -> String {
         match self {
             Self::Local(p) => p

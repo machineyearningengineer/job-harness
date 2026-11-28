@@ -86,6 +86,8 @@ pub struct AgentOptions {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub reasoning: Option<String>,
+    /// Saved per workspace in `UiState::fast_mode`, not here, so windows do not share it.
+    #[serde(skip)]
     pub fast_mode: bool,
     /// When true on macOS, spawns `caffeinate -di -w <pid>` only for the duration of an active turn.
     pub keep_awake: bool,

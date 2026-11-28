@@ -4,6 +4,7 @@
 use crate::chat_bridge::AgentOptions;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 fn default_true() -> bool {
@@ -25,6 +26,8 @@ pub struct UiState {
     pub drawer_width: Option<u32>,
     pub agent_kind: Option<String>,
     pub agent: AgentOptions,
+    /// Fast mode by workspace (`WorkspaceTarget::key`), so each window keeps its own.
+    pub fast_mode: BTreeMap<String, bool>,
     pub last_seen_activity_at: Option<String>,
 }
 
@@ -42,6 +45,7 @@ impl Default for UiState {
             drawer_width: None,
             agent_kind: None,
             agent: AgentOptions::default(),
+            fast_mode: BTreeMap::new(),
             last_seen_activity_at: None,
         }
     }
@@ -72,14 +76,23 @@ impl UiState {
             .unwrap_or_default()
     }
 
+    /// Other workspaces' fast mode, as saved by their windows, survives this window's save.
+    fn keep_fast_modes_of(mut self, on_disk: Self) -> Self {
+        let mut all = on_disk.fast_mode;
+        all.append(&mut self.fast_mode);
+        self.fast_mode = all;
+        self
+    }
+
     /// Atomic write (temp file + rename) so a crash never leaves a half-written file.
     pub fn save(&self) -> Result<()> {
         let path = Self::path().context("No home directory")?;
+        let state = self.clone().keep_fast_modes_of(Self::load());
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&state)?)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -95,5 +108,23 @@ mod tests {
         assert!(s.reduce_motion);
         assert!(!s.chat_open);
         assert!(s.agent.model.is_none());
+    }
+
+    #[test]
+    fn fast_mode_is_kept_per_workspace() {
+        // A file from before fast mode was per workspace: its global flag is not inherited.
+        let old: UiState = serde_json::from_str(r#"{"agent":{"fast_mode":true}}"#).unwrap();
+        assert!(!old.agent.fast_mode && old.fast_mode.is_empty());
+
+        let on = |key: &str, fast| UiState {
+            fast_mode: [(key.to_owned(), fast)].into(),
+            ..UiState::default()
+        };
+        let disk = on("Remote (a)", true).keep_fast_modes_of(UiState::default());
+        let disk = on("Remote (b)", false).keep_fast_modes_of(disk);
+        assert_eq!(disk.fast_mode.get("Remote (a)"), Some(&true));
+        assert_eq!(disk.fast_mode.get("Remote (b)"), Some(&false));
+        let disk = on("Remote (a)", false).keep_fast_modes_of(disk);
+        assert_eq!(disk.fast_mode.get("Remote (a)"), Some(&false));
     }
 }

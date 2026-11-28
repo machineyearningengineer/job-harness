@@ -406,6 +406,7 @@ impl JobHarnessApp {
                 .cloned()
                 .unwrap_or(AgentRuntime::Unconfigured)
         });
+        agent_opts.fast_mode = saved.fast_mode.get(&target.key()) == Some(&true);
         if let Some(cfg_fast) = runtime.read_configured_fast_mode() {
             agent_opts.fast_mode = cfg_fast;
         }
@@ -785,6 +786,7 @@ impl JobHarnessApp {
             drawer_width: Some(self.drawer_width.round() as u32),
             agent_kind: Some(self.runtime.kind().to_owned()),
             agent: self.agent_opts.clone(),
+            fast_mode: [(self.client.target.key(), self.agent_opts.fast_mode)].into(),
             last_seen_activity_at: self.last_seen_activity_at.clone(),
         }
     }
