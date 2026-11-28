@@ -314,7 +314,7 @@ impl Mail {
             .audit(
                 begun,
                 request.clone(),
-                json!({"status":"begun","summary":about,"session":session,"window_seconds_left":left.as_secs()}),
+                json!({"status":"begun","summary":format!("begun: {about}"),"session":session,"window_seconds_left":left.as_secs()}),
             )
             .await?
             .is_some()

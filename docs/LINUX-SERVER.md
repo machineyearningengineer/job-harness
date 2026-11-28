@@ -275,7 +275,7 @@ never open one: they get drafts. The socket directory must let the owner user re
 `owner.sock` (for example mode 0751), while `serve.sock` stays 0660.
 
 The audit is in the ledger's event log as tool `mail_gate` (`jh call list_events`):
-each refusal, and for each allowed action a `begun` event before the call and its
+each refusal, and for each allowed action a `begun:` event before the call and its
 outcome after it, with recipients, subject or event, and session, but not the body.
 
 ## Update

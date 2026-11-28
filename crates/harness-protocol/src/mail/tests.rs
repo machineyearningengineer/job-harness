@@ -116,7 +116,7 @@ async fn the_owner_window_allows_once_and_replays_and_expires() {
     assert!(
         summaries
             .iter()
-            .any(|s| s.starts_with("gmail.send to [someone@example.invalid]")),
+            .any(|s| s.starts_with("begun: gmail.send to [someone@example.invalid]")),
         "{summaries:?}"
     );
     assert!(
