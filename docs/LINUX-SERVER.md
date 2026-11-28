@@ -219,8 +219,9 @@ ACP covers chat today.
 
 An agent in remote mode can be given Gmail and Google Calendar without being able to
 send anything itself. `jh serve` holds the credential and offers one tool, `mail`. What
-reaches other people runs only when **you** approve that exact ask, through a login the
-agent cannot use, and every ask and outcome is recorded in the ledger. It goes through
+reaches other people runs only when **you** asked for it: in a desktop chat message you
+typed, or by approving that exact ask, both through a login the agent cannot use. Every
+ask and outcome is recorded in the ledger. It goes through
 [Executor](https://executor.sh), which links your Google accounts; nothing changes on
 a server where mail is not connected.
 
@@ -242,10 +243,29 @@ action that writes takes only its own fields (no `from` alias, no other calendar
 | Actions | Runs |
 |---|---|
 | `gmail.search`, `gmail.readThread`, `gmail.readMessage`, `gmail.attachment`, `gmail.labels`, `gmail.draft`, `gmail.modify` (no trash or spam), `calendar.agenda`, `calendar.calendars`, `calendar.freeBusy` | always |
-| `gmail.send`, `calendar.respond`, `calendar.createEvent` | never on the agent's call: kept as an ask for you; need an `idempotency_key` |
+| `gmail.send`, `calendar.respond`, `calendar.createEvent` | only when your own chat message asked for it, else kept as an ask for you; need an `idempotency_key` |
 
-A gated call answers `needs_owner` with the ask's id and preview; a send is also saved as
-a draft. A send names everyone it reaches (`to`, `cc`, `bcc`; a reply too, and no
+**Asked in chat.** Before each message you type reaches the agent, the app hands its text
+to the server through the owner login (`said SESSION TEXT`, below); `jh call` names the
+chat session from `HERMES_SESSION_ID` or `JOB_HARNESS_SESSION`. A gated action then runs
+at once, with no click, only if your latest message in that session, from the last 10
+minutes and not used for anything else yet:
+
+- asks for it in words: send, reply, respond or email (not as a noun: "the email from
+  Jane" asks for nothing); accept, rsvp or confirm; decline; maybe; book, schedule,
+  create, invite or add;
+- has no word holding it back: don't, not, never, wait, hold, later, draft, without,
+  unless;
+- names everyone it reaches: each recipient, cc, bcc and attendee by full address; a
+  reply's sender may instead be named by name or company; an invitation by its
+  organizer or a word of its title.
+
+Each message lets one action run. Text you pasted or quoted, prompts the app writes,
+cron jobs and phone chats never count. Anything else becomes an ask, and its card says
+why it needed your click (for example "eve@example.com is not named in your message").
+
+A gated call that does not run answers `needs_owner` with the ask's id, preview and the
+reason (`why_ask`); a send is also saved as a draft. A send names everyone it reaches (`to`, `cc`, `bcc`; a reply too, and no
 `replyAll`), and an invitation answer is shown with the event as your calendar has it. The same `idempotency_key` is the same ask (no second draft), and once you have
 answered it returns the recorded outcome. One whose outcome was never recorded answers
 `outcome_unknown` and is not tried again. Asking, approving and discarding run one at a
@@ -270,8 +290,11 @@ computer's key, with a forced command:
 restrict,from="YOUR.COMPUTER.IP",command="jh presence --socket /run/job-harness/ledger/owner.sock" ssh-ed25519 AAAA... you@laptop
 ```
 
-`jh presence` accepts `pending`, `approve ID` and `discard ID` and nothing else. Open the
-app with `jh open --ssh agent@server --owner owner@server`: when a chat turn ends it
+`jh presence` accepts `pending`, `approve ID`, `discard ID` and `said SESSION BASE64`
+and nothing else. The app logs in as the owner with a key of its own, made on first use
+at `~/Library/Application Support/Job Harness/owner_ed25519` (`~/.config/job-harness/`
+on Linux): put its `.pub` in that line, not a key anything else on your computer uses.
+Open the app with `jh open --ssh agent@server --owner owner@server`: when a chat turn ends it
 lists the asks through that login and shows the newest in its own card, recipients and
 subject first and the body below, exactly as it will be sent; **Send** (or Answer,
 Create) runs it, Discard drops it, and the next one follows. The agent's own permission
@@ -284,8 +307,9 @@ Never forward your SSH agent to the agent's login (`AllowAgentForwarding no` for
 log in as the owner. `from=` stops that too.
 
 The audit is in the ledger's event log as tool `mail_gate` (`jh call list_events`): each
-ask with its full request, and for each approved one a `begun:` event before the call
-and its outcome after it (or `discarded`); drafts and mailbox changes the agent makes
+ask with its full request, and for each one that runs a `begun:` event before the call
+(saying "approved" or quoting the chat message that asked) and its outcome after it (or
+`discarded`); drafts and mailbox changes the agent makes
 itself are recorded too.
 
 ## Update

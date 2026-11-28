@@ -4,6 +4,7 @@ pub mod agent_host;
 pub mod context_host;
 pub mod mail;
 pub mod mcp;
+#[cfg(unix)]
 pub mod owner;
 pub mod provider;
 pub mod remote;

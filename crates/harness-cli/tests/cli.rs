@@ -729,7 +729,9 @@ fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
             .current_dir(temp.path())
             .args(args)
             .env("XDG_CONFIG_HOME", temp.path().join("server-config"))
-            .env_remove("SSH_ORIGINAL_COMMAND");
+            .env_remove("SSH_ORIGINAL_COMMAND")
+            .env_remove("HERMES_SESSION_ID")
+            .env_remove("JOB_HARNESS_SESSION");
         for (key, value) in env {
             command.env(key, value);
         }
@@ -803,6 +805,27 @@ fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
     assert_eq!(bot()["data"]["replayed"], true);
     let again = jh(&["presence", "--socket", owner, "approve", &ask], &[]);
     assert_eq!(again["error"]["code"], "not_found", "{again}");
+    // What the owner typed in a chat, relayed by their login, sends once with no click.
+    let typed = "c2VuZCBhIGhpIHRvIGFAZXhhbXBsZS5pbnZhbGlk"; // "send a hi to a@example.invalid"
+    let heard = jh(
+        &["presence", "--socket", owner],
+        &[("SSH_ORIGINAL_COMMAND", &format!("said acp-1 {typed}"))],
+    );
+    assert_eq!(heard["ok"], true, "{heard}");
+    let in_chat = |key: &str| {
+        jh(
+            &["call", "mail", "--input", &send.replace("k1", key)],
+            &[
+                ("JOB_HARNESS_REMOTE_URL", &remote),
+                ("HERMES_SESSION_ID", "acp-1"),
+            ],
+        )
+    };
+    let sent = in_chat("k2");
+    assert_eq!(sent["ok"], true, "{sent}");
+    // The same message, replayed for another send, only asks.
+    let replayed = in_chat("k3");
+    assert_eq!(replayed["error"]["code"], "needs_owner", "{replayed}");
     server.kill().unwrap();
     let _ = server.wait();
     // Every gated attempt is in the ledger.
@@ -817,7 +840,12 @@ fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
         .filter(|e| e["tool"] == "mail_gate")
         .map(|e| e["summary"].as_str().unwrap())
         .collect();
-    assert_eq!(summaries.len(), 3, "{summaries:?}");
+    assert_eq!(summaries.len(), 6, "{summaries:?}");
+    assert!(
+        summaries
+            .iter()
+            .any(|s| s.starts_with("asked in chat: \"send a hi to a@example.invalid\", begun"))
+    );
     assert!(
         summaries
             .iter()

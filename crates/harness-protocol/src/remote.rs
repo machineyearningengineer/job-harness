@@ -303,6 +303,7 @@ impl Client {
     /// The server's envelope. Without one, a 4xx is the request's fault and is not
     /// retried; anything else is `remote_unavailable`.
     pub async fn call(&self, tool: &str, arguments: &Value) -> Value {
+        let arguments = with_session(tool, arguments, |name| std::env::var(name).ok());
         let response = self
             .http
             .post("http://localhost/v1/call")
@@ -324,6 +325,22 @@ impl Client {
             Err(err) => unavailable(&format!("Cannot reach {}: {err}", self.endpoint)),
         }
     }
+}
+
+/// A `mail` call names the chat session it runs in: the caller's, unless it says.
+/// Agents export it to their commands (`HERMES_SESSION_ID` for Hermes over ACP). Only
+/// what the owner typed in that session can let a send run without a click.
+fn with_session(tool: &str, arguments: &Value, env: impl Fn(&str) -> Option<String>) -> Value {
+    let mut arguments = arguments.clone();
+    if tool == "mail"
+        && arguments.get("session").is_none()
+        && let Some(session) = ["JOB_HARNESS_SESSION", "HERMES_SESSION_ID"]
+            .into_iter()
+            .find_map(|name| env(name).filter(|value| !value.is_empty()))
+    {
+        arguments["session"] = json!(session);
+    }
+    arguments
 }
 
 fn rejected(status: reqwest::StatusCode) -> Value {
@@ -368,6 +385,24 @@ mod tests {
         assert_eq!(health["name"], name);
         let host = health["host"].as_str().unwrap();
         assert!(host.contains('@') && !host.ends_with('@'), "{host}");
+    }
+
+    #[test]
+    fn mail_calls_carry_the_callers_chat_session() {
+        let env = |name: &str| (name == "HERMES_SESSION_ID").then(|| "acp-1".to_owned());
+        assert_eq!(with_session("mail", &json!({}), env)["session"], "acp-1");
+        let given = json!({"session":"mine"});
+        assert_eq!(with_session("mail", &given, env)["session"], "mine");
+        assert!(
+            with_session("bootstrap", &json!({}), env)
+                .get("session")
+                .is_none()
+        );
+        assert!(
+            with_session("mail", &json!({}), |_| None)
+                .get("session")
+                .is_none()
+        );
     }
 
     #[tokio::test]

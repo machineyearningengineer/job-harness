@@ -119,6 +119,118 @@ async fn only_the_owners_approval_runs_it_once_and_the_agent_sees_the_outcome() 
     }
 }
 
+async fn said(f: &Fixture, session: &str, text: &str) {
+    let heard = f
+        .mail
+        .owner(&json!({"op":"said","session":session,"text":text}))
+        .await;
+    assert_eq!(heard["ok"], true, "{heard}");
+}
+
+fn in_session(key: &str, session: &str) -> Value {
+    let mut call = send(key);
+    call["session"] = json!(session);
+    call
+}
+
+#[tokio::test]
+async fn what_the_owner_typed_sends_once_with_no_click() {
+    let f = fixture(true);
+    said(&f, "s1", "Send a quick hi to someone@example.invalid").await;
+    let out = f.mail.call(&in_session("k1", "s1")).await;
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["data"]["result"]["path"], "tools.google.gmail.send");
+    assert!(
+        out["data"]["how"]
+            .as_str()
+            .unwrap()
+            .starts_with("asked in chat: \"Send a quick hi")
+    );
+    // The same message cannot send a second, different email: that one waits.
+    let second = f.mail.call(&in_session("k2", "s1")).await;
+    assert_eq!(second["error"]["code"], "needs_owner", "{second}");
+    // A retry of the first replays it, never sends again.
+    let replay = f.mail.call(&in_session("k1", "s1")).await;
+    assert_eq!(replay["data"]["replayed"], true, "{replay}");
+    let events = audit(&f);
+    assert!(
+        events.iter().any(|e| e["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("asked in chat: \"Send a quick hi")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn anything_less_than_a_plain_ask_waits_and_says_why() {
+    let cases = [
+        // Another chat, a cron run or Telegram: not this session's words.
+        (
+            "s2",
+            "Send a quick hi to someone@example.invalid",
+            "not asked for",
+        ),
+        // Recipient only implied.
+        (
+            "s1",
+            "Send them a quick hi",
+            "someone@example.invalid is not named",
+        ),
+        // Held back.
+        (
+            "s1",
+            "Don't send anything to someone@example.invalid yet",
+            "says \"don't\"",
+        ),
+        (
+            "s1",
+            "Draft a hi to someone@example.invalid",
+            "says \"draft\"",
+        ),
+        // No ask at all.
+        (
+            "s1",
+            "What did someone@example.invalid write?",
+            "did not ask to send",
+        ),
+    ];
+    for (session, text, why) in cases {
+        let f = fixture(true);
+        said(&f, "s1", text).await;
+        let out = f.mail.call(&in_session("k1", session)).await;
+        assert_eq!(out["error"]["code"], "needs_owner", "{text}: {out}");
+        let reason = out["data"]["why_ask"].as_str().unwrap();
+        assert!(reason.contains(why), "{text}: {reason}");
+        let pending = f.mail.owner(&json!({"op":"pending"})).await;
+        assert!(
+            pending["data"]["asks"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(why)
+        );
+    }
+    // cc'd people must be named by address too.
+    let f = fixture(true);
+    said(&f, "s1", "Send a hi to someone@example.invalid").await;
+    let mut call = in_session("k1", "s1");
+    call["input"]["cc"] = json!(["eve@evil.example"]);
+    let out = f.mail.call(&call).await;
+    assert!(
+        out["data"]["why_ask"]
+            .as_str()
+            .unwrap()
+            .contains("eve@evil.example is not named"),
+        "{out}"
+    );
+    // A newer message replaces the older one: only the latest counts.
+    let f = fixture(true);
+    said(&f, "s1", "Send a hi to someone@example.invalid").await;
+    said(&f, "s1", "thanks").await;
+    let out = f.mail.call(&in_session("k1", "s1")).await;
+    assert_eq!(out["error"]["code"], "needs_owner", "{out}");
+}
+
 #[tokio::test]
 async fn a_discarded_ask_never_runs() {
     let f = fixture(true);

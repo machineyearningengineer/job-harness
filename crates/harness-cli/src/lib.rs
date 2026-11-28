@@ -142,7 +142,8 @@ enum Command {
         #[arg(long)]
         bind: String,
         /// The owner's login (user name or uid): only it, on --owner-socket, may
-        /// approve the `mail` tool's asks (send, answer an invitation, book).
+        /// relay what the owner typed in chat or approve the `mail` tool's asks (send,
+        /// answer an invitation, book).
         #[arg(long, requires = "owner_socket")]
         owner: Option<String>,
         #[arg(long, requires = "owner")]
@@ -153,8 +154,9 @@ enum Command {
         #[command(subcommand)]
         action: MailCmd,
     },
-    /// The owner login's SSH forced command: relay `pending`, `approve ID` or `discard
-    /// ID` (from SSH_ORIGINAL_COMMAND, else the arguments) to `jh serve`'s owner socket.
+    /// The owner login's SSH forced command: relay `pending`, `approve ID`, `discard ID`
+    /// or `said SESSION BASE64` (from SSH_ORIGINAL_COMMAND, else the arguments) to `jh
+    /// serve`'s owner socket.
     Presence {
         #[arg(long)]
         socket: PathBuf,
@@ -206,9 +208,9 @@ enum Command {
         /// `jh service install-agents` makes).
         #[arg(long)]
         agents_socket: Option<String>,
-        /// The owner's login on the server (owner@server): the app shows the agent's
-        /// asks to send mail, answer invitations or book, and runs one only when you
-        /// approve it.
+        /// The owner's login on the server (owner@server), through the app's own key:
+        /// what you type there lets a send, invitation answer or booking you asked for
+        /// run; anything else is shown as an ask that runs only when you approve it.
         #[arg(long)]
         owner: Option<String>,
     },

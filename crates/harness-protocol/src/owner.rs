@@ -15,15 +15,55 @@ fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
-/// `pending`, `approve ID` or `discard ID`, the only words the owner's login may send,
-/// as one JSON request line.
+/// A chat session id as agents print them: no spaces, quotes or shell syntax.
+fn valid_session(session: &str) -> bool {
+    (1..=128).contains(&session.len())
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+/// The most of a typed chat message relayed.
+const MAX_SAID: usize = 8000;
+
+/// `pending`, `approve ID`, `discard ID` or `said SESSION BASE64-TEXT` (what the owner
+/// just typed in that chat session), the only words the owner's login may send, as
+/// one JSON request line.
 pub fn parse_command(words: &str) -> anyhow::Result<Value> {
+    use base64::Engine as _;
     let words: Vec<&str> = words.split_ascii_whitespace().collect();
-    match words.as_slice() {
-        ["pending"] => Ok(json!({"op":"pending"})),
-        [op @ ("approve" | "discard"), id] if valid_id(id) => Ok(json!({"op":op,"id":id})),
-        _ => anyhow::bail!("Usage: pending | approve ID | discard ID"),
-    }
+    let request = match words.as_slice() {
+        ["pending"] => json!({"op":"pending"}),
+        [op @ ("approve" | "discard"), id] => json!({"op":op,"id":id}),
+        ["said", session, text] => {
+            let text = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| anyhow::anyhow!("said takes base64 UTF-8 text"))?;
+            json!({"op":"said","session":session,"text":text})
+        }
+        _ => anyhow::bail!("Usage: pending | approve ID | discard ID | said SESSION BASE64"),
+    };
+    checked(&request).ok_or_else(|| anyhow::anyhow!("Not an ask id, session or message"))
+}
+
+/// The request if it is one the owner may make, with nothing else in it.
+fn checked(request: &Value) -> Option<Value> {
+    let text = |key: &str| request[key].as_str();
+    Some(match text("op")? {
+        "pending" => json!({"op":"pending"}),
+        op @ ("approve" | "discard") => {
+            let id = text("id").filter(|id| valid_id(id))?;
+            json!({"op":op,"id":id})
+        }
+        "said" => {
+            let session = text("session").filter(|s| valid_session(s))?;
+            let said = text("text").filter(|t| !t.is_empty() && t.chars().count() <= MAX_SAID)?;
+            json!({"op":"said","session":session,"text":said})
+        }
+        _ => return None,
+    })
 }
 
 /// The uid and primary group of local user `name` (or a uid), from /etc/passwd. A uid
@@ -90,23 +130,15 @@ async fn serve_one(stream: tokio::net::UnixStream, owner: u32, mail: &Mail) -> s
         json!({"ok":false,"error":"No request"})
     } else {
         match serde_json::from_str::<Value>(&line) {
-            // The same words the forced command accepts, and nothing else.
-            Ok(request) => match request_words(&request).and_then(|w| parse_command(&w).ok()) {
+            // The same requests the forced command makes, and nothing else.
+            Ok(request) => match checked(&request) {
                 Some(request) => mail.owner(&request).await,
-                None => json!({"ok":false,"error":"pending, approve or discard"}),
+                None => json!({"ok":false,"error":"pending, approve, discard or said"}),
             },
             Err(_) => json!({"ok":false,"error":"Send one JSON line"}),
         }
     };
     write.write_all(format!("{reply}\n").as_bytes()).await
-}
-
-fn request_words(request: &Value) -> Option<String> {
-    let op = request["op"].as_str()?;
-    Some(match request["id"].as_str() {
-        Some(id) => format!("{op} {id}"),
-        None => op.to_owned(),
-    })
 }
 
 /// `jh presence`: the owner login's forced command. Relays `SSH_ORIGINAL_COMMAND`
@@ -152,5 +184,15 @@ mod tests {
             assert!(parse_command(bad).is_err(), "{bad}");
         }
         assert!(!valid_id(&"a".repeat(65)));
+        let said = parse_command("said acp-1 c2VuZCBpdA==").unwrap();
+        assert_eq!(said["text"], "send it");
+        for bad in [
+            "said a;b c2VuZCBpdA==",
+            "said acp-1 !!!",
+            "said acp-1",
+            "said acp-1 ",
+        ] {
+            assert!(parse_command(bad).is_err(), "{bad}");
+        }
     }
 }

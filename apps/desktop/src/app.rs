@@ -329,6 +329,9 @@ pub struct JobHarnessApp {
     chat_input: String,
     chat_attachments: Vec<PathBuf>,
     pasted_snippets: Vec<String>,
+    /// What the owner typed for the turn about to start (not pasted, quoted or added
+    /// by the app): only this can let a send they asked for go out without a click.
+    typed_message: Option<String>,
     attached_role: Option<(String, String)>,
     quoted_reply: Option<String>,
     input_all_selected: bool,
@@ -552,6 +555,7 @@ impl JobHarnessApp {
             chat_input: String::new(),
             chat_attachments: Vec::new(),
             pasted_snippets: Vec::new(),
+            typed_message: None,
             attached_role: None,
             quoted_reply: None,
             input_all_selected: false,
@@ -2995,6 +2999,7 @@ impl JobHarnessApp {
             if steer && self.streaming {
                 self.stop_stream(cx);
             }
+            self.typed_message = Some(raw.trim().to_owned());
             self.submit_prompt_with_attachments(prompt, attachments, false, cx);
         }
     }
@@ -3010,6 +3015,8 @@ impl JobHarnessApp {
         from_quick_bar: bool,
         cx: &mut Context<Self>,
     ) {
+        // A message queued behind a running turn goes as one the app wrote.
+        let typed = self.typed_message.take().unwrap_or_default();
         let trimmed = prompt.trim().to_owned();
         if trimmed.is_empty() && attachments.is_empty() || self.refuse_offline(cx) {
             return;
@@ -3089,7 +3096,10 @@ impl JobHarnessApp {
             self.client.target.local_root().map(PathBuf::from),
             trimmed,
             attachments,
-            self.agent_opts.clone(),
+            AgentOptions {
+                typed,
+                ..self.agent_opts.clone()
+            },
             tx,
             cancel,
         );
@@ -4007,6 +4017,13 @@ impl JobHarnessApp {
                         .text_color(theme::text_secondary())
                         .child(line.to_owned())
                 }))
+                .when(!ask.reason.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_color(theme::text_muted())
+                            .child(format!("Needs your click: {}", ask.reason)),
+                    )
+                })
                 .when(!body.is_empty(), |card| {
                     card.child(
                         div()

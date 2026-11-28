@@ -380,6 +380,8 @@ struct Ask {
     input: Value,
     /// What the owner is shown, made when asked.
     preview: String,
+    /// Why it did not run straight from the chat.
+    reason: String,
     drafted: Value,
     at: Instant,
 }
@@ -387,7 +389,7 @@ struct Ask {
 impl Ask {
     /// What the agent is told about its ask.
     fn answer(&self) -> Value {
-        json!({"action":self.action,"ask":self.id,"drafted":self.drafted,"preview":self.preview})
+        json!({"action":self.action,"ask":self.id,"drafted":self.drafted,"preview":self.preview,"why_ask":self.reason})
     }
 }
 
@@ -401,6 +403,8 @@ pub struct Mail {
     google: Google,
     engine: Arc<Engine>,
     asks: Mutex<Vec<Ask>>,
+    /// What the owner typed in the desktop chat lately, from the owner login.
+    said: Mutex<Vec<said::Said>>,
     gate: tokio::sync::Mutex<()>,
 }
 
@@ -424,6 +428,7 @@ impl Mail {
             google: Google::new(path),
             engine,
             asks: Mutex::new(Vec::new()),
+            said: Mutex::new(Vec::new()),
             gate: tokio::sync::Mutex::new(()),
         }
     }
@@ -544,6 +549,7 @@ impl Mail {
         if self.recorded(format!("mail-begun:{key}")).await?.is_some() {
             return Ok(outcome_unknown(action));
         }
+        let session = args["session"].as_str().unwrap_or_default();
         let request = json!({"action":action,"input":input});
         let existing = self
             .asks()
@@ -560,6 +566,14 @@ impl Mail {
                 ));
             }
             None => {
+                // Asked for plainly in the owner's own words: it runs, no click.
+                let reason = match self.by_chat(&config, action, &input, session).await {
+                    Ok(said) => {
+                        let how = format!("asked in chat: \"{}\"", said::excerpt(&said.text));
+                        return self.run(&config, key, action, &input, &how).await;
+                    }
+                    Err(reason) => reason,
+                };
                 if self.asks().len() >= MAX_ASKS {
                     return Ok(refuse(
                         "needs_owner",
@@ -593,6 +607,7 @@ impl Mail {
                     action: action.to_owned(),
                     input: input.clone(),
                     preview: shown,
+                    reason,
                     drafted,
                     at: Instant::now(),
                 };
@@ -610,18 +625,21 @@ impl Mail {
                 answer
             }
         };
+        let why = answer["why_ask"].as_str().unwrap_or_default();
         let message = if action == "gmail.send" {
-            "Not sent: only the owner can send. It is saved as a draft and waits for their approval in the desktop app."
+            format!(
+                "Not sent ({why}). It is saved as a draft and waits for the owner's click in the desktop app."
+            )
         } else {
-            "Not done: only the owner can do this. It waits for their approval in the desktop app."
+            format!("Not done ({why}). It waits for the owner's click in the desktop app.")
         };
         Ok(envelope(
             false,
             answer,
             Some((
                 "needs_owner",
-                message.into(),
-                "Tell the owner it is ready and waits for them; do not ask again or work around it.",
+                message,
+                "Tell the owner it is ready and waits for their click, and why; do not ask again or work around it.",
             )),
         ))
     }
@@ -696,11 +714,24 @@ impl Mail {
                 .iter()
                 .rev()
                 .map(|ask| {
-                    json!({"id":ask.id,"action":ask.action,"preview":ask.preview,
+                    json!({"id":ask.id,"action":ask.action,"preview":ask.preview,"reason":ask.reason,
                         "asked_seconds_ago":ask.at.elapsed().as_secs()})
                 })
                 .collect();
             return Ok(envelope(true, json!({"asks":asks}), None));
+        }
+        if op == "said" {
+            let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+            said.retain(|s| s.at.elapsed() < said::SAID_LIFE);
+            if said.len() >= said::MAX_SAID {
+                said.remove(0);
+            }
+            said.push(said::Said {
+                session: request["session"].as_str().unwrap_or_default().to_owned(),
+                text: request["text"].as_str().unwrap_or_default().to_owned(),
+                at: Instant::now(),
+            });
+            return Ok(envelope(true, json!({"heard":true}), None));
         }
         let _gate = self.gate.lock().await;
         let id = request["id"].as_str().unwrap_or_default();
@@ -732,29 +763,164 @@ impl Mail {
         let Some(config) = load(&self.google.path) else {
             return Ok(not_connected());
         };
-        // Begun before the call, so a crash in between can never be retried blindly.
+        self.run(&config, key, action, input, "approved").await
+    }
+
+    /// Run a gated action once: `begun` before the call (so a crash in between is
+    /// never retried blindly), its outcome after.
+    async fn run(
+        &self,
+        config: &Config,
+        key: &str,
+        action: &str,
+        input: &Value,
+        how: &str,
+    ) -> anyhow::Result<Value> {
+        let request = json!({"action":action,"input":input});
+        let about = format!("{action} {}", headline(&preview(action, input)));
         if self
             .audit(
                 format!("mail-begun:{key}"),
                 request.clone(),
-                json!({"status":"begun","summary":format!("approved, begun: {about}")}),
+                json!({"status":"begun","summary":format!("{how}, begun: {about}")}),
             )
             .await?
             .is_some()
         {
             return Ok(outcome_unknown(action));
         }
-        let (status, result, error) = match self.google.call(&config, action, input).await {
+        let (status, result, error) = match self.google.call(config, action, input).await {
             Ok(value) => ("done", value, None),
             Err(Failure::NotSent(err)) => ("not_sent", Value::Null, Some(err)),
             Err(Failure::Unknown(err)) => ("unknown", Value::Null, Some(err)),
         };
-        let recorded = json!({"status":status,"summary":format!("{status}: {about}"),"result":result,"error":error});
-        self.audit(outcome, request, recorded.clone()).await?;
+        let recorded = json!({"status":status,"summary":format!("{status}: {about}"),"how":how,"result":result,"error":error});
+        self.audit(format!("mail-outcome:{key}"), request, recorded.clone())
+            .await?;
         Ok(match status {
-            "done" => envelope(true, json!({"action":action,"result":result}), None),
+            "done" => envelope(
+                true,
+                json!({"action":action,"how":how,"result":result}),
+                None,
+            ),
             _ => replayed(recorded),
         })
+    }
+
+    /// The owner's latest message in `session` if it plainly asks for this action and
+    /// names everyone it reaches; it is used up. Otherwise why a click is needed.
+    async fn by_chat(
+        &self,
+        config: &Config,
+        action: &str,
+        input: &Value,
+        session: &str,
+    ) -> Result<said::Said, String> {
+        let latest = {
+            let said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+            said.iter()
+                .rev()
+                .find(|s| s.session == session && s.at.elapsed() < said::SAID_LIFE)
+                .map(|s| (s.text.clone(), s.at))
+        };
+        let (text, at) =
+            latest.ok_or("not asked for in a desktop chat message in the last 10 minutes")?;
+        let words = said::words(&text);
+        said::intent(
+            action,
+            input["response"].as_str().unwrap_or_default(),
+            &words,
+        )?;
+        let list = |key: &str| -> Vec<String> {
+            input[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let unnamed = |who: &String| format!("{who} is not named in your message");
+        match action {
+            "gmail.send" => {
+                // A reply may go to its sender named by name or company; anyone else
+                // must be named by address.
+                let sender = match input["replyToMessageId"].as_str() {
+                    Some(id) => {
+                        let read = json!({"account":config.account,"messageId":id});
+                        match self.google.call(config, "gmail.readMessage", &read).await {
+                            Ok(message) => header(&message, "from"),
+                            Err(_) => None,
+                        }
+                    }
+                    None => None,
+                };
+                for who in list("to") {
+                    let is_sender = sender
+                        .as_deref()
+                        .is_some_and(|s| said::address(s) == said::address(&who));
+                    let named = if is_sender {
+                        said::names_person(&text, &words, sender.as_deref().unwrap_or_default())
+                    } else {
+                        said::names_address(&text, &who)
+                    };
+                    if !named {
+                        return Err(unnamed(&who));
+                    }
+                }
+                if let Some(who) = list("cc")
+                    .iter()
+                    .chain(&list("bcc"))
+                    .find(|w| !said::names_address(&text, w))
+                {
+                    return Err(unnamed(who));
+                }
+            }
+            "calendar.respond" => {
+                let agenda = json!({"account":config.account,"days":120});
+                let id = input["eventId"].as_str().unwrap_or_default();
+                let event = match self.google.call(config, "calendar.agenda", &agenda).await {
+                    Ok(events) => find_event(&events, id),
+                    Err(_) => None,
+                }
+                .ok_or("the invitation is not in the calendar")?;
+                let organizer = or(
+                    field(&event["organizer"], &["email"]),
+                    field(&event, &["organizer"]),
+                );
+                let organizer = match field(&event["organizer"], &["displayName"]) {
+                    name if !name.is_empty() => format!("{name} <{organizer}>"),
+                    _ => organizer,
+                };
+                let title = said::words(&field(&event, &["summary", "title"]));
+                let named = said::names_person(&text, &words, &organizer)
+                    || title.iter().any(|w| {
+                        w.chars().count() >= 4
+                            && !said::GENERIC.contains(&w.as_str())
+                            && words.contains(w)
+                    });
+                if !named {
+                    return Err(
+                        "your message does not name this invitation's organizer or event".into(),
+                    );
+                }
+            }
+            _ => {
+                if let Some(who) = list("attendees")
+                    .iter()
+                    .find(|w| !said::names_address(&text, w))
+                {
+                    return Err(unnamed(who));
+                }
+            }
+        }
+        // One action per message.
+        let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        let at = said
+            .iter()
+            .position(|s| s.session == session && s.at == at)
+            .ok_or("your message was already used for another action")?;
+        Ok(said.remove(at))
     }
 }
 
@@ -1153,5 +1319,6 @@ pub async fn connect(account: &str, dry_run: bool) -> anyhow::Result<Value> {
     )
 }
 
+mod said;
 #[cfg(test)]
 mod tests;

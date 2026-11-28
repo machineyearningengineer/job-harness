@@ -1219,6 +1219,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "futures-util",
  "http-body-util",
  "job-harness-core",

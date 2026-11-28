@@ -95,6 +95,42 @@ pub fn open(
     Ok(tunnel)
 }
 
+/// The owner login's key, made on first use: `owner_ed25519` (0600) beside the app's
+/// state, its `.pub` for the server's owner login. Only the app uses it, so a key the
+/// agent's login or anything else holds cannot answer for the owner.
+pub fn owner_key() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("No HOME")?;
+    let dir = PathBuf::from(home).join(if cfg!(target_os = "macos") {
+        "Library/Application Support/Job Harness"
+    } else {
+        ".config/job-harness"
+    });
+    let key = dir.join("owner_ed25519");
+    if key.exists() {
+        return Ok(key);
+    }
+    std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let made = Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "job-harness owner",
+            "-f",
+        ])
+        .arg(&key)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|err| format!("Could not run ssh-keygen: {err}"))?;
+    if !made.success() {
+        return Err("ssh-keygen could not make the owner key".into());
+    }
+    Ok(key)
+}
+
 /// Make `dir` 0700 in one step, or fail: never use one someone else prepared. One left
 /// by an earlier process with this pid is ours to replace.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
@@ -190,8 +226,9 @@ impl Tunnel {
         command
     }
 
-    /// Ask the server, as the owner's login, `pending`, `approve ID` or `discard ID`
-    /// (its forced command takes nothing else) and return its answer's data. A login
+    /// Ask the server, as the owner's login, `pending`, `approve ID`, `discard ID` or
+    /// `said SESSION TEXT` (its forced command takes nothing else) and return its
+    /// answer's data. A login
     /// of its own each time: rare, and nothing is left running. `None` without
     /// `--owner`.
     pub fn owner(&self, words: &str) -> Option<Result<serde_json::Value, String>> {
@@ -211,12 +248,14 @@ impl Tunnel {
             "-o",
             "ServerAliveCountMax=3",
         ]);
-        if let Some(identity) = &self.identity {
-            command
-                .args(["-o", "IdentitiesOnly=yes", "-i"])
-                .arg(identity);
-        }
+        // Its own key, used for nothing else: the server's owner login takes only it.
+        let identity = match owner_key() {
+            Ok(identity) => identity,
+            Err(err) => return Some(Err(err)),
+        };
         command
+            .args(["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i"])
+            .arg(identity)
             .args(["-T", owner, "--", words])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
