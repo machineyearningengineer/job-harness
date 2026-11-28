@@ -263,8 +263,12 @@ computer's key, with a forced command:
 
 ```text
 # ~owner/.ssh/authorized_keys
-restrict,command="jh presence --socket /run/job-harness/ledger/owner.sock" ssh-ed25519 AAAA... you@laptop
+restrict,from="YOUR.COMPUTER.IP",command="jh presence --socket /run/job-harness/ledger/owner.sock" ssh-ed25519 AAAA... you@laptop
 ```
+
+Never forward your SSH agent to the agent's login (`AllowAgentForwarding no` for it in
+`sshd_config`; the app passes `ForwardAgent=no`): with your agent, the agent's user could
+log in as the owner. `from=` stops that too.
 
 `jh presence` accepts `open SESSION [SECONDS]` and `close SESSION` and nothing else.
 Then open the app with `jh open --ssh agent@server --owner owner@server`: before each

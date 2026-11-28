@@ -164,7 +164,16 @@ impl Tunnel {
     fn ssh(&self) -> Command {
         let mut command = Command::new("ssh");
         command.arg("-S").arg(self.control());
-        command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+        // No agent on the server: a forwarded agent would let the agent's user log in
+        // with this key, including as the owner.
+        command.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ForwardAgent=no",
+        ]);
         if let Some(identity) = &self.identity {
             command
                 .args(["-o", "IdentitiesOnly=yes", "-i"])
@@ -189,7 +198,14 @@ impl Tunnel {
         let ssh = |args: &[&str]| {
             let mut command = Command::new("ssh");
             command.arg("-S").arg(self.dir.join("o"));
-            command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+            command.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ForwardAgent=no",
+            ]);
             if let Some(identity) = &self.identity {
                 command
                     .args(["-o", "IdentitiesOnly=yes", "-i"])
