@@ -277,6 +277,12 @@ jobs:
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
       - name: Point the formula and cask at this release
         run: |
+          # A rerun of an older release never moves the tap back.
+          current=$(sed -nE 's/^  version "([^"]*)"/\1/p' Formula/job-harness.rb | head -1)
+          if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "${RELEASE_TAG#v}" | sort -V | tail -1)" != "${RELEASE_TAG#v}" ]; then
+            echo "Tap is on $current, newer than $RELEASE_TAG; leaving it."
+            exit 0
+          fi
           gh release download "$RELEASE_TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
           sum() {
             awk -v f="$1" '$2 == f || $2 == ("*" f) { print $1 }' "$RUNNER_TEMP/SHA256SUMS" | grep -E '^[0-9a-f]{64}$'

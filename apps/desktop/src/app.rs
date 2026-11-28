@@ -31,9 +31,9 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -446,6 +446,7 @@ impl JobHarnessApp {
             .zip(crate::demo_seed::sample_workspace_dir().as_deref())
             .is_some_and(|(a, b)| a == b);
 
+        let remote_label = saved.remote_labels.get(&client.target.key()).cloned();
         let mut app = Self {
             client,
             runtime,
@@ -476,6 +477,7 @@ impl JobHarnessApp {
                 } else {
                     "Loading workspace…".into()
                 },
+                remote_label,
                 ..Default::default()
             },
             needs_first_run: missing_local_ws,
@@ -697,21 +699,37 @@ impl JobHarnessApp {
     }
 
     fn start_watcher_loop(rx: Receiver<()>, cx: &mut Context<Self>) {
+        let rx = Arc::new(Mutex::new(rx));
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(800))
+                // Wake on a change at once rather than on the next tick.
+                let waiting = rx.clone();
+                let got = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let rx = waiting.lock().unwrap();
+                        rx.recv_timeout(Duration::from_millis(800))
+                    })
                     .await;
-                let mut changed = false;
-                while rx.try_recv().is_ok() {
-                    changed = true;
-                }
+                let changed = match got {
+                    Ok(()) => true,
+                    Err(RecvTimeoutError::Timeout) => false,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(800))
+                            .await;
+                        false
+                    }
+                };
                 if changed {
-                    // Debounce burst file saves quietly off-thread
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    while rx.try_recv().is_ok() {}
+                    // The first load (the server's first event) goes at once; later
+                    // bursts of file saves are debounced quietly off-thread.
+                    if this.update(cx, |app, _| !app.loading).unwrap_or(true) {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                    }
+                    while rx.lock().unwrap().try_recv().is_ok() {}
                     let _ = this.update(cx, |app, cx| {
                         app.refresh_snapshot_async(false, cx);
                     });
@@ -804,6 +822,12 @@ impl JobHarnessApp {
             agent_kind: Some(self.runtime.kind().to_owned()),
             agent: self.agent_opts.clone(),
             fast_mode: [(self.client.target.key(), self.agent_opts.fast_mode)].into(),
+            remote_labels: self
+                .snapshot
+                .remote_label
+                .iter()
+                .map(|label| (self.client.target.key(), label.clone()))
+                .collect(),
             last_seen_activity_at: self.last_seen_activity_at.clone(),
         }
     }
@@ -1323,6 +1347,11 @@ impl JobHarnessApp {
                                     }
                                 }
                             }
+                        }
+                        let mut snap = snap;
+                        // A server that did not answer its health keeps its name.
+                        if snap.remote_label.is_none() && app.client.target.local_root().is_none() {
+                            snap.remote_label = app.snapshot.remote_label.take();
                         }
                         app.snapshot = snap;
                         if show_pill {
@@ -4222,8 +4251,12 @@ impl JobHarnessApp {
                                             .text_color(gpui::rgba(0x38bdf8dd)),
                                     ),
                             )
+                            // Fixed width: a label that changes (the tunnel's, then the
+                            // server's name) never moves the search box.
                             .child(
                                 div()
+                                    .w(px(260.0))
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(ws_label),
@@ -4784,6 +4817,10 @@ impl JobHarnessApp {
         cx.notify();
     }
 
+    fn chat_agent_pending(&self) -> bool {
+        matches!(self.runtime, AgentRuntime::Remote) && crate::acp::discovering()
+    }
+
     fn render_chat_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let input_active = self.active_input == ActiveInput::Chat;
         let agent_pop_open = self.active_popover == ActivePopover::Agent;
@@ -4795,6 +4832,11 @@ impl JobHarnessApp {
             ((self.chat_width - 195.0) / 7.5).clamp(6.0, 40.0) as usize
         };
         let model_badge = truncate_end(&self.active_model_badge(), badge_chars);
+        // Until the server's agent answers, its Fast and history controls hold their
+        // places, disabled, so nothing moves when it connects.
+        let agent_pending = self.chat_agent_pending();
+        let fast_slot = agent_pending || self.runtime.supports_fast_mode(&self.agent_opts);
+        let sessions_slot = (agent_pending || self.runtime.supports_sessions()) && !self.streaming;
         let placeholder = if self.streaming {
             "Send a follow-up…".to_owned()
         } else if let Some((company, _)) = &self.attached_role {
@@ -4926,8 +4968,8 @@ impl JobHarnessApp {
                                             .child("▾"),
                                     ),
                             )
-                            .when(self.runtime.supports_fast_mode(&self.agent_opts), |r| {
-                                let fast_on = self.agent_opts.fast_mode;
+                            .when(fast_slot, |r| {
+                                let fast_on = self.agent_opts.fast_mode && !agent_pending;
                                 r.child(
                                     div()
                                         .id("chat-fast-toggle")
@@ -4947,12 +4989,17 @@ impl JobHarnessApp {
                                         } else {
                                             theme::hairline()
                                         })
-                                        .hover(|s| s.bg(theme::row_hover()))
-                                        .cursor_pointer()
+                                        .when(agent_pending, |b| b.opacity(0.45))
+                                        .when(!agent_pending, |b| {
+                                            b.hover(|s| s.bg(theme::row_hover())).cursor_pointer()
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap(px(3.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.chat_agent_pending() {
+                                                return;
+                                            }
                                             let next = !this.agent_opts.fast_mode;
                                             this.agent_opts.fast_mode = next;
                                             this.runtime.sync_fast_mode(next);
@@ -4999,7 +5046,7 @@ impl JobHarnessApp {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .when(self.runtime.supports_sessions() && !self.streaming, |d| {
+                            .when(sessions_slot, |d| {
                                 let sess_open = self.active_popover == ActivePopover::Sessions;
                                 let resuming = self.resumed_session_label.is_some();
                                 d.child(
@@ -5014,9 +5061,14 @@ impl JobHarnessApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme::row_hover()))
+                                        .when(agent_pending, |b| b.opacity(0.45))
+                                        .when(!agent_pending, |b| {
+                                            b.cursor_pointer().hover(|s| s.bg(theme::row_hover()))
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.chat_agent_pending() {
+                                                return;
+                                            }
                                             if this.active_popover == ActivePopover::Sessions {
                                                 this.active_popover = ActivePopover::None;
                                                 cx.notify();

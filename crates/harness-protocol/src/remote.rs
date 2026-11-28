@@ -150,6 +150,11 @@ fn spawn_watcher(
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
             && !matches!(ev.kind, notify::EventKind::Access(_))
+            && !(!ev.paths.is_empty()
+                && ev
+                    .paths
+                    .iter()
+                    .all(|p| harness_core::state::is_read_side_effect(p)))
         {
             let rev = revision.fetch_add(1, Ordering::Relaxed) + 1;
             let _ = tx.send(rev);

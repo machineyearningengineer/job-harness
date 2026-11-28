@@ -2,7 +2,7 @@
 //! Local mode calls `job-harness-core::Engine` directly in-process (zero HTTP overhead).
 //! Remote mode reaches `jh serve` through the app's own SSH tunnel ([`crate::ssh`]), or a
 //! given URL, with live SSE events.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use job_harness_core::{Engine, storage};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
@@ -335,16 +335,27 @@ impl WorkspaceClient {
     }
 
     pub fn load_snapshot(&self) -> Result<WorkspaceSnapshot> {
-        let batch = self.call(
-            "query_batch",
-            json!({
-                "steps": [
-                    {"id": "boot", "tool": "bootstrap", "arguments": {"operation": "daily_check", "capabilities": []}},
-                    {"id": "queue", "tool": "review_queue", "arguments": {"limit": 50}},
-                    {"id": "events", "tool": "list_events", "arguments": {"limit": 30}}
-                ]
-            }),
-        )?;
+        // Three independent reads; over a tunnel each is a round trip, so send them
+        // together and build the board when the slowest arrives.
+        let (batch, records, remote_health) = std::thread::scope(|scope| {
+            let records = scope.spawn(|| self.load_records());
+            let health = scope.spawn(|| self.remote_health());
+            let batch = self.call(
+                "query_batch",
+                json!({
+                    "steps": [
+                        {"id": "boot", "tool": "bootstrap", "arguments": {"operation": "daily_check", "capabilities": []}},
+                        {"id": "queue", "tool": "review_queue", "arguments": {"limit": 50}},
+                        {"id": "events", "tool": "list_events", "arguments": {"limit": 30}}
+                    ]
+                }),
+            );
+            let records = records
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("Reading the pipeline failed")));
+            (batch, records, health.join().ok().flatten())
+        });
+        let batch = batch?;
         if batch["ok"] != true {
             let msg = batch["error"]["message"]
                 .as_str()
@@ -484,8 +495,8 @@ impl WorkspaceClient {
                 .unwrap_or(30),
         };
 
-        // Load pipeline records first so attention items can display exact interview countdowns
-        let records = self.load_records()?;
+        // Pipeline records first so attention items can display exact interview countdowns
+        let records = records?;
         let scheduled_by_path: std::collections::HashMap<String, String> = records
             .iter()
             .filter_map(|row| {
@@ -843,7 +854,7 @@ impl WorkspaceClient {
             } else {
                 format!("{unfinished_runs} unfinished run(s) need reconcile")
             },
-            remote_label: self.remote_health().as_ref().and_then(remote_label),
+            remote_label: remote_health.as_ref().and_then(remote_label),
         })
     }
 
@@ -1281,9 +1292,7 @@ pub fn spawn_change_listener(
                         }
                         let relevant = ev.paths.iter().any(|p| {
                             let s = p.to_string_lossy();
-                            !s.ends_with(".sqlite3-wal")
-                                && !s.ends_with(".sqlite3-shm")
-                                && !s.ends_with(".sqlite3-journal")
+                            !job_harness_core::state::is_read_side_effect(p)
                                 && !s.ends_with(".tmp")
                                 && !s.ends_with(".DS_Store")
                                 && !s.contains("/.git/")
@@ -1307,8 +1316,9 @@ pub fn spawn_change_listener(
                 let (client, base) = http_client(&url, None);
                 loop {
                     // Through a tunnel, wait for it instead of retrying blind.
+                    // Polled finely: the board's first load waits on this.
                     while ensure_online().is_err() {
-                        std::thread::sleep(Duration::from_millis(500));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                     if let Ok(resp) = client.get(format!("{base}/v1/events")).send() {
                         // The first event after a reconnect refreshes the board.

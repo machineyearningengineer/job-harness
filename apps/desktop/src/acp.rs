@@ -73,23 +73,30 @@ fn connected() -> bool {
 /// Ask the host for its agents until one answers, then make a spare session.
 fn discover() {
     loop {
-        if connected() {
-            match first_agent() {
-                Ok(agent) => {
-                    let spare = new_session(&agent).ok();
-                    // Ready once the spare session told us the agent's options.
-                    with(|state| {
-                        state.agent = Some(agent);
-                        state.spare = spare;
-                        state.problem = None;
-                    });
-                    return;
-                }
-                Err(err) => with(|state| state.problem = Some(err.to_string())),
+        // Ask as soon as the link is up; wait between failed asks.
+        while !connected() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match first_agent() {
+            Ok(agent) => {
+                let spare = new_session(&agent).ok();
+                // Ready once the spare session told us the agent's options.
+                with(|state| {
+                    state.agent = Some(agent);
+                    state.spare = spare;
+                    state.problem = None;
+                });
+                return;
             }
+            Err(err) => with(|state| state.problem = Some(err.to_string())),
         }
         std::thread::sleep(Duration::from_secs(5));
     }
+}
+
+/// Still finding the server's agent: its controls are known only once it answers.
+pub fn discovering() -> bool {
+    enabled() && with(|state| state.agent.is_none())
 }
 
 fn first_agent() -> Result<Agent> {
