@@ -137,6 +137,27 @@ async fn a_discarded_ask_never_runs() {
 }
 
 #[tokio::test]
+async fn an_invitation_answer_shows_the_event_the_calendar_names() {
+    let f = fixture(true);
+    let out = f
+        .mail
+        .call(&json!({"action":"calendar.respond","idempotency_key":"r1",
+            "input":{"eventId":"ev1","response":"accepted"}}))
+        .await;
+    assert_eq!(out["error"]["code"], "needs_owner", "{out}");
+    let preview = out["data"]["preview"].as_str().unwrap();
+    // The dry run's agenda has no such event: the owner is told to look first.
+    assert!(
+        preview.starts_with("Answer this invitation?\nEvent: not found")
+            && preview.contains("Answer: accepted"),
+        "{preview}"
+    );
+    let agenda = json!({"events":[{"id":"ev0"},{"id":"ev1","summary":"Interview","start":{"dateTime":"2026-12-01T10:00"},"organizer":{"email":"r@example.invalid"}}]});
+    assert_eq!(find_event(&agenda, "ev1").unwrap()["summary"], "Interview");
+    assert!(find_event(&agenda, "").is_none());
+}
+
+#[tokio::test]
 async fn a_begun_send_without_outcome_is_never_repeated() {
     let f = fixture(true);
     f.engine
@@ -176,6 +197,11 @@ async fn reading_and_drafting_run_and_writes_take_only_their_fields() {
         .call(&json!({"action":"gmail.draft","input":{"body":"x"}}))
         .await;
     assert_eq!(draft["ok"], true, "{draft}");
+    let archive = f
+        .mail
+        .call(&json!({"action":"gmail.modify","input":{"threadIds":["t"],"archive":true}}))
+        .await;
+    assert_eq!(archive["ok"], true, "{archive}");
     for args in [
         json!({"action":"gmail.modify","input":{"threadIds":["t"],"trash":true}}),
         json!({"action":"gmail.modify","input":{"threadIds":["t"],"addLabels":["Trash"]}}),
@@ -188,6 +214,9 @@ async fn reading_and_drafting_run_and_writes_take_only_their_fields() {
         json!({"action":"calendar.createEvent","idempotency_key":"k","input":{"summary":"s","start":"t","calendarId":"shared"}}),
         json!({"action":"calendar.respond","idempotency_key":"k","input":{"eventId":"e","response":"maybe"}}),
         json!({"action":"gmail.send","input":{"body":"x"}}),
+        // A reply names its recipients, so the owner sees who it reaches.
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"body":"x","replyToMessageId":"m"}}),
+        json!({"action":"gmail.send","idempotency_key":"k","input":{"body":"x","to":["a@example.invalid"],"replyAll":true}}),
     ] {
         assert_eq!(
             f.mail.call(&args).await["error"]["code"],

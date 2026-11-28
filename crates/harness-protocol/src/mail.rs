@@ -190,7 +190,9 @@ fn check(action: &str, input: &serde_json::Map<String, Value>) -> Result<(), Str
         return Err(format!("{action} needs '{name}'"));
     }
     if action == "gmail.modify"
-        && input["addLabels"]
+        && input
+            .get("addLabels")
+            .unwrap_or(&Value::Null)
             .as_array()
             .into_iter()
             .flatten()
@@ -199,9 +201,22 @@ fn check(action: &str, input: &serde_json::Map<String, Value>) -> Result<(), Str
     {
         return Err("Moving mail to the trash or spam is not offered.".into());
     }
+    // Who a send reaches is what the owner sees: named, never left to the thread.
+    if action == "gmail.send" {
+        if input
+            .get("to")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            return Err("gmail.send needs 'to' (for a reply too)".into());
+        }
+        if input.get("replyAll").is_some_and(|v| v == true) {
+            return Err("gmail.send does not take replyAll; name everyone in to and cc".into());
+        }
+    }
     if action == "calendar.respond"
         && !["accepted", "declined", "tentative"]
-            .contains(&input["response"].as_str().unwrap_or(""))
+            .contains(&input.get("response").and_then(Value::as_str).unwrap_or(""))
     {
         return Err("response is accepted, declined or tentative".into());
     }
@@ -232,17 +247,7 @@ fn preview(action: &str, input: &Value) -> String {
             line("Cc", list("cc"));
             line("Bcc", list("bcc"));
             line("Subject", text("subject").to_owned());
-            if !text("replyToMessageId").is_empty() {
-                let who = match (input["to"].is_array(), input["replyAll"] == true) {
-                    (_, true) => "its sender and everyone on it",
-                    (false, false) => "its sender",
-                    (true, false) => "the addresses above",
-                };
-                line(
-                    "Reply",
-                    format!("to message {}, to {who}", text("replyToMessageId")),
-                );
-            }
+            line("In reply to message", text("replyToMessageId").to_owned());
             format!("Send this email?\n{}\n\n{}", lines.join("\n"), text("body"))
         }
         "calendar.respond" => {
@@ -283,12 +288,30 @@ fn summary(action: &str, input: &Value) -> String {
     head.lines().skip(1).collect::<Vec<_>>().join("; ")
 }
 
+/// The event with `id` anywhere in an agenda answer.
+fn find_event(value: &Value, id: &str) -> Option<Value> {
+    match value {
+        Value::Object(map)
+            if !id.is_empty()
+                && (map.get("id").and_then(Value::as_str) == Some(id)
+                    || map.get("eventId").and_then(Value::as_str) == Some(id)) =>
+        {
+            Some(value.clone())
+        }
+        Value::Object(map) => map.values().find_map(|v| find_event(v, id)),
+        Value::Array(items) => items.iter().find_map(|v| find_event(v, id)),
+        _ => None,
+    }
+}
+
 /// A gated call waiting for the owner.
 struct Ask {
     id: String,
     key: String,
     action: String,
     input: Value,
+    /// What the owner is shown, made when asked.
+    preview: String,
     drafted: Value,
     at: Instant,
 }
@@ -424,11 +447,11 @@ impl Mail {
         let request = json!({"action":action,"input":input});
         let existing = self.asks().iter().find(|ask| ask.key == key).map(|ask| {
             (
-                (ask.id.clone(), ask.drafted.clone()),
+                (ask.id.clone(), ask.drafted.clone(), ask.preview.clone()),
                 ask.action == action && ask.input == input,
             )
         });
-        let (id, drafted) = match existing {
+        let (id, drafted, shown) = match existing {
             Some((_, false)) => {
                 return Ok(refuse(
                     "idempotency_conflict",
@@ -455,6 +478,7 @@ impl Mail {
                 } else {
                     Value::Null
                 };
+                let shown = self.describe(&config, action, &input).await;
                 let id = uuid::Uuid::new_v4().to_string();
                 self.audit(
                     format!("mail-ask:{key}"),
@@ -470,11 +494,12 @@ impl Mail {
                         key: key.to_owned(),
                         action: action.to_owned(),
                         input: input.clone(),
+                        preview: shown.clone(),
                         drafted: drafted.clone(),
                         at: Instant::now(),
                     });
                 }
-                (id, drafted)
+                (id, drafted, shown)
             }
         };
         let message = if action == "gmail.send" {
@@ -484,13 +509,57 @@ impl Mail {
         };
         Ok(envelope(
             false,
-            json!({"action":action,"ask":id,"drafted":drafted,"preview":preview(action, &input)}),
+            json!({"action":action,"ask":id,"drafted":drafted,"preview":shown}),
             Some((
                 "needs_owner",
                 message.into(),
                 "Tell the owner it is ready and waits for them; do not ask again or work around it.",
             )),
         ))
+    }
+
+    /// The ask as the owner will see it. An invitation is named by the calendar, not by
+    /// the agent: its title, time and organizer, looked up by its id.
+    async fn describe(&self, config: &Config, action: &str, input: &Value) -> String {
+        let shown = preview(action, input);
+        if action != "calendar.respond" {
+            return shown;
+        }
+        let agenda = json!({"account":config.account,"days":120});
+        let event = match self.google.call(config, "calendar.agenda", &agenda).await {
+            Ok(events) => find_event(&events, input["eventId"].as_str().unwrap_or_default()),
+            Err(_) => None,
+        };
+        let about = match event {
+            Some(event) => {
+                let pick = |v: &Value, keys: &[&str]| {
+                    keys.iter()
+                        .find_map(|k| v[*k].as_str())
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let start = &event["start"];
+                format!(
+                    "Event: {}\nWhen: {}\nOrganizer: {}",
+                    pick(&event, &["summary", "title"]),
+                    start
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| pick(start, &["dateTime", "date"])),
+                    event["organizer"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| pick(&event["organizer"], &["email", "displayName"])),
+                )
+            }
+            None => {
+                "Event: not found in your calendar's next 120 days; look before answering".into()
+            }
+        };
+        match shown.split_once('\n') {
+            Some((head, rest)) => format!("{head}\n{about}\n{rest}"),
+            None => format!("{shown}\n{about}"),
+        }
     }
 
     /// One request from the owner socket: `pending`, `approve ID` or `discard ID`.
@@ -508,7 +577,7 @@ impl Mail {
                 .asks()
                 .iter()
                 .map(|ask| {
-                    json!({"id":ask.id,"action":ask.action,"preview":preview(&ask.action, &ask.input),
+                    json!({"id":ask.id,"action":ask.action,"preview":ask.preview,
                         "asked_seconds_ago":ask.at.elapsed().as_secs()})
                 })
                 .collect();

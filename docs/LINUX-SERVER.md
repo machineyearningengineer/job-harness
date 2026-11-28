@@ -245,7 +245,8 @@ action that writes takes only its own fields (no `from` alias, no other calendar
 | `gmail.send`, `calendar.respond`, `calendar.createEvent` | never on the agent's call: kept as an ask for you; need an `idempotency_key` |
 
 A gated call answers `needs_owner` with the ask's id and preview; a send is also saved as
-a draft. The same `idempotency_key` is the same ask (no second draft), and once you have
+a draft. A send names everyone it reaches (`to`, `cc`, `bcc`; a reply too, and no
+`replyAll`), and an invitation answer is shown with the event as your calendar has it. The same `idempotency_key` is the same ask (no second draft), and once you have
 answered it returns the recorded outcome. One whose outcome was never recorded answers
 `outcome_unknown` and is not tried again. At most 20 asks wait, for up to a day, in
 `jh serve`'s memory: a restart drops them (the drafts stay).
