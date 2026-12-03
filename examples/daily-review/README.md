@@ -1,8 +1,8 @@
-# Rehearse a daily review locally
+# Daily review rehearsal
 
-These two messages are fictional: one resolved application confirmation and one recruiter conversation needing a reply, with no known application. Dates, labels and provider IDs are fixtures. They are not a fresh scan or live mail connection.
+Two fictional messages: an application confirmation, and a recruiter asking for a reply about no known application. Nothing here reads real mail.
 
-Use the current source-built core; the unchanged v0.2.0 preview predates the daily tools. From the toolkit checkout, choose a **new folder outside the repo**. On macOS/Linux:
+From this checkout, using a **new folder outside the repo** (macOS/Linux):
 
 ```sh
 jh --root "$HOME/Career/daily-rehearsal" init
@@ -12,14 +12,16 @@ jh --root "$HOME/Career/daily-rehearsal" call execute_batch --input examples/dai
 jh --root "$HOME/Career/daily-rehearsal" daily check
 ```
 
-In PowerShell, use `(Join-Path $HOME "Career/daily-rehearsal")` for `--root`, and copy the fixture with:
+In PowerShell, use `(Join-Path $HOME "Career/daily-rehearsal")` for `--root` and copy the fixture with:
 
 ```powershell
 Copy-Item examples/daily-review/observations.json (Join-Path $HOME "Career/daily-rehearsal/applications/evidence/daily-demo.json")
 ```
 
-The first check is read-only and marks its input as supplied observations. The batch starts a local review run, checks the snapshot, records `daily_update` with `action=record_review`, and finishes the run. Exact `$ref` values carry the run ID and observed source hash between steps. The last check reads saved evidence and reports that no live mailbox read occurred.
+1. The first check is read-only.
+2. The batch starts a review run, records it (`daily_update` with `action=record_review`) and finishes the run, passing IDs between steps with `$ref`.
+3. The last check reads the saved evidence and says no live mailbox was read.
 
-Expect two recruiting communications, one reply request and one archive candidate. No application is created and nothing is archived, sent or booked. A candidate is only a proposal: this rehearsal deliberately does not provide human approval or a one-shot host action. The fixed historical timestamp would also fail the fresh-read requirement for beginning an archive today.
+Expect two recruiting messages, one reply request and one archive candidate. Nothing is created, archived, sent or booked: the rehearsal gives no human approval, and its old timestamp would fail the fresh-read check anyway. Rerunning the batch is recognised as a repeat; don't reuse its keys for different input.
 
-Rerunning the unchanged batch recognizes its saved action keys. Do not reuse its keys for changed input. For real work, read the [daily guide](../../resources/guides/daily-review.md), inspect current schemas and use your host's actual observations and human-reviewed selection. `begin_mail_archive` is a separate call and is forbidden in a batch.
+For real use, read the [daily review guide](../../resources/guides/daily-review.md). `begin_mail_archive` is always a separate call, never part of a batch.

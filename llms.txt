@@ -21,12 +21,15 @@ Job Harness gives AI agents durable career memory and hard safety rails while ke
 - Open a server's workspace in the desktop app: `jh open --ssh user@server` (remembered; a plain launch reopens it)
 
 ## Key documentation
-- [README.md](README.md): The three ways to start, backup and moving between computers.
-- [docs/LINUX-SERVER.md](docs/LINUX-SERVER.md): Run it on an always-on server, sync, and open it from the desktop app over SSH.
-- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Automated setup instructions for AI coding agents.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Rust crate structure, invariants, SQLite ledger, and MCP v2 contract.
-- [docs/AUTOMATION.md](docs/AUTOMATION.md): Delegation modes (Drafts only, Assisted, Autonomous) and fail-closed permissions.
-- [docs/SECRETS.md](docs/SECRETS.md): 1-use ephemeral secret handoff (`jh secret`) and email-OTP-first policy.
-- [docs/TOOLING.md](docs/TOOLING.md): Recommended connectors for mail, calendar, web search, and browser automation.
-- [docs/CV.md](docs/CV.md): Evidence-backed master CV and child tracks with Typst.
-- [resources/guides/career-operations.md](resources/guides/career-operations.md): Daily career operating contract for agents.
+- [README.md](README.md): How to start, back up and move between computers.
+- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Setup steps for AI agents.
+- [docs/INSTALL.md](docs/INSTALL.md): Install options and workspace selection.
+- [docs/BACKUP.md](docs/BACKUP.md): `jh sync`, moving between computers and `.jhb` bundles.
+- [docs/LINUX-SERVER.md](docs/LINUX-SERVER.md): Run it on an always-on server and open it from the desktop app over SSH.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Crates, key rules and licenses.
+- [docs/AUTOMATION.md](docs/AUTOMATION.md): Background runs and delegation modes (Drafts only, Assisted, Autonomous).
+- [docs/SECRETS.md](docs/SECRETS.md): One-time secrets (`jh secret`), recommended connectors and browser sessions.
+- [docs/CV.md](docs/CV.md): Evidence-linked CVs with Typst.
+- [docs/NOTES.md](docs/NOTES.md): Importing notes and transcripts, and finding related history.
+- [docs/MODELS.md](docs/MODELS.md): Optional local models.
+- [resources/guides/career-operations.md](resources/guides/career-operations.md): Daily operating guide for agents.

@@ -1,24 +1,30 @@
 # Architecture
 
-Job Harness is a deterministic local state, safety, and workflow engine. It never embeds an agent runtime or stores external credentials.
+Job Harness keeps career state, enforces the safety rules and runs workflows on your machine. It has no built-in agent and stores no external credentials.
 
 <p align="center">
   <img src="assets/architecture.svg" alt="Job Harness technical system architecture whiteboard" width="100%">
 </p>
 
-## Layers
+## Parts
 
-1. **Core engine (`crates/harness-core`):** SQLite WAL coordinator (`applications/operations/harness.sqlite`), exact deduplication, immutable SHA-256 submission packets, atomic total + per-channel daily caps, derived attention (`review_queue`), and typed v2 JSON schemas (`resources/schemas/tools.json`).
-2. **Transports (`crates/harness-protocol`):** Focused/full stdio MCP server (`rmcp`) and headless HTTP/SSE workspace server (`jh serve`) for remote VPS clients.
-3. **Desktop UI (`apps/desktop`):** Optional native GPUI desktop app (Metal/Vulkan/DirectX) with live local (`Engine` + filesystem watcher) or remote (`jh serve` SSE) sync, draggable Kanban board, CVs master/track tree, and zero-duplication streaming chat bridge to your host agent.
-4. **CLI (`crates/harness-cli`):** Single static binary (`job-harness`, aliased as `jh`) with embedded skills, guides, and schemas.
-5. **Private workspace (user-owned):** Canonical Markdown/JSON career facts, CVs, 2-layer company/round briefs, and `harness.sqlite` stored outside this repository.
+| Part | Path | What it does |
+|---|---|---|
+| Core | `crates/harness-core` | SQLite store (`applications/operations/harness.sqlite`), duplicate checks, frozen SHA-256 submission packets, daily caps, the `review_queue`, and the tool schemas (`resources/schemas/tools.json`) |
+| Transports | `crates/harness-protocol` | stdio MCP server and `jh serve` for remote clients |
+| CLI | `crates/harness-cli` | One binary (`job-harness`, alias `jh`) with the skills, guides and schemas built in |
+| Desktop app | `apps/desktop` | Optional native window: board, CVs, chat with your agent, local or over SSH |
+| Workspace | yours | Markdown/JSON career facts, CVs, briefs and `harness.sqlite`, kept outside this repo |
 
-## Key invariants
+## Key rules
 
-- **One-shot submission boundary:** `prepare_application` → `begin_submission` → single external submit → `finish_submission`. Unclear outcomes become `outcome_unknown` and block accidental retries until externally reconciled.
-- **Derived vs. persisted state:** Urgency (`urgent_now` / `upcoming` / `background`), `needs_attention_now`, `daily_budget`, and CV `track_fit` are computed fresh on read — never stored as drift-prone flags. Only immutable submission facts, canonical records, and suppression metadata persist.
-- **Fail-closed defaults:** All 5 external action switches in `config/career-ledger.json:permissions` default to `false`.
-- **No external credentials:** Browser sessions, mail/calendar OAuth, and model keys live strictly in the host runtime.
+- **One submit per application.** `prepare_application` → `begin_submission` → one external submit → `finish_submission`. An unclear result becomes `outcome_unknown` and blocks any retry until someone checks what happened.
+- **Computed, not stored.** Urgency, `needs_attention_now`, `daily_budget` and CV `track_fit` are worked out on each read. Only submission facts, records and suppression data are saved.
+- **Off by default.** All five external action permissions in `config/career-ledger.json` start `false`.
+- **No credentials.** Browser sessions, mail and calendar logins and model keys stay in the agent host.
 
-See [resources/guides/job-harness-contract.md](../resources/guides/job-harness-contract.md) for the exact v2 tool contract.
+The full tool contract is in [job-harness-contract.md](../resources/guides/job-harness-contract.md).
+
+## Licenses
+
+Job Harness is MIT licensed. Dependencies, fonts, model weights and native runtimes keep their own licenses. Release archives include a third-party inventory and the collected license texts. Model weights and runtimes are never bundled; each is a separate, explicit download (see [MODELS.md](MODELS.md)).

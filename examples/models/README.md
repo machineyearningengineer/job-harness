@@ -1,6 +1,6 @@
-# Synthetic native model probes
+# Model probes
 
-These fictional messages and project excerpts contain no candidate facts, contacts or private ledger data. Probes call an explicitly selected, already-running native provider; they do not install or download anything and cannot archive, send, apply or change canonical records.
+Fictional messages and project excerpts for testing [local models](../../docs/MODELS.md). Probes call a provider that is already running; they download nothing and cannot archive, send, apply or change records.
 
 ```sh
 job-harness-local probe --model embeddinggemma2-text \
@@ -15,16 +15,10 @@ job-harness-local probe --model kev-0.8b \
 job-harness-local encoding-check --cache /absolute/model/cache --output encoding-report.json
 ```
 
-The embedding probe checks32×768-dimensional vectors, five warm queries, one synthetic retrieval ranking and real Rust CLI index/search source anchors. Typed probes use the frozen [triage-fixture.json](triage-fixture.json): six cases, original and reversed choice order, two repeated requests, all four typed primitives, raw probabilities, independent consistency rules and real Rust CLI triage. `encoding-check` compares token IDs and pointer positions with [kev-reference-token-ids.json](kev-reference-token-ids.json), recorded from the pinned author SDK on the same fictional inputs.
+- The **embedding probe** checks 32 vectors of 768 dimensions, five warm queries, one ranking and real CLI index/search anchors.
+- **Decision probes** use [triage-fixture.json](triage-fixture.json): six cases, in original and reversed choice order, plus repeats and real CLI triage.
+- **`encoding-check`** compares token IDs and pointer positions with [kev-reference-token-ids.json](kev-reference-token-ids.json), recorded from the author's SDK.
 
-`native-*-2026-10-12.json` reports are the current native measurements. Older files without `native-` document development runs of the original upstream SDK wrappers. Their Python/MLX startup and latency values are **not native-provider measurements**. The old Laya prototype sorted schema-cache keys, so its reversed requests reused original choice order; its report is annotated. The native provider respects caller order and shows two urgency flips, alongside wrong labels and abstentions. No report establishes general accuracy, calibration or a model ranking.
+`native-*-2026-10-12.json` are the current measurements. Files without `native-` are older runs of the upstream Python/MLX wrappers; their timings are not native measurements, and the old Laya report is annotated because that prototype ignored reversed choice order. No report shows general accuracy or ranks the models.
 
-The runnable catalog contains only EmbeddingGemma2 text, Laya s256 and Kev 0.8B. Larger candidates inspected as metadata during development were not downloaded or tested and are no longer setup options. Historical SDK reports are retained as evaluation evidence; they do not add installable profiles.
-
-Historical reports retain the original category code `receipt`, meaning an
-**application confirmation**. Their recorded probabilities and model inputs are
-unchanged. Saved proof is called **evidence** in the app and guides; the
-[compatibility note](../../resources/guides/job-harness-contract.md) explains old
-machine identifiers.
-
-See [docs/MODELS.md](../../docs/MODELS.md) for actual native limitations and exact upstream sources. No weights, SDKs or generated kernels are tracked here.
+Older reports use the category code `receipt` for an application confirmation; their recorded data is unchanged (see the [contract](../../resources/guides/job-harness-contract.md)). No weights or SDKs are stored here.

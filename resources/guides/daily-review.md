@@ -11,7 +11,7 @@ jh --root /absolute/private/workspace daily check --observations applications/ev
 jh --root /absolute/private/workspace daily update --input daily-update.json
 ```
 
-Both commands return the engine's version 2 JSON envelope for piping. A JSON file works on Windows, macOS and Linux; omit `--input` to supply JSON on stdin. `daily check` with no JSON reads only saved workspace state. It does not connect an inbox or claim a fresh scan. `daily update` needs the reviewed evidence/actions required by its schema and performs local updates only.
+Both commands return the engine's JSON envelope for piping. A JSON file works on Windows, macOS and Linux; omit `--input` to supply JSON on stdin. `daily check` with no JSON reads only saved workspace state. It does not connect an inbox or claim a fresh scan. `daily update` needs the reviewed evidence/actions required by its schema and performs local updates only.
 
 Check flags `--observations`, `--source-sha256`, `--offset` and `--limit` are optional conveniences for the equivalent JSON fields. Observation paths are relative to the private workspace. If a flag and JSON input specify the same field, their values must agree; a conflict fails rather than silently overriding the input. Follow returned paging before describing the entire queue.
 
@@ -19,7 +19,7 @@ For a fresh read-only host check without saving a file first, supply the complet
 
 Inspect exact inputs with `jh schemas daily_check` and `jh schemas daily_update`. In focused MCP, load these with `inspect_tools`; the calls behave the same as the CLI. Bootstrap the matching operation and read `.agents/skills/career-daily-review/SKILL.md` through `read_record`.
 
-With the current source build, try the [fictional rehearsal](../../examples/daily-review/README.md). It records two supplied messages in a new external workspace and archives nothing. The unchanged v0.2.0 archive predates these daily commands. Existing valid workspaces can be selected without resetting them; missing daily routes in an older workflow configuration use embedded defaults.
+Try the [fictional rehearsal](../../examples/daily-review/README.md). It records two supplied messages in a new external workspace and archives nothing. Existing valid workspaces can be selected without resetting them; missing daily routes in an older workflow configuration use embedded defaults.
 
 ## Use the agent and connections you already have
 
