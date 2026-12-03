@@ -153,13 +153,17 @@ jobs:
           rm -rf "target/$RELEASE_TARGET" "providers/local/native/target/$RELEASE_TARGET" "apps/desktop/target/$RELEASE_TARGET" \
             target/msrv target/wasm32-unknown-unknown \
             target/debug/incremental providers/local/native/target/debug/incremental apps/desktop/target/debug/incremental
-      - name: Test and build this exact source
+      # Format, lint, repository and contract checks give the same answer everywhere: run them once.
+      - name: Platform-independent checks
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           cargo +1.97.1 fmt --all -- --check
           cargo +1.97.1 clippy --workspace --all-targets --locked -- -D warnings
-          cargo +1.97.1 test --workspace --all-targets --locked
           cargo +1.97.1 run -p job-harness-dev --locked -- repository
           cargo +1.97.1 run -p job-harness-dev --locked -- contracts --check
+      - name: Test and build this exact source
+        run: |
+          cargo +1.97.1 test --workspace --all-targets --locked
           cargo +1.97.1 build --release --bins --locked
       - name: Verify the copied core executable
         run: cargo +1.97.1 run -p job-harness-dev --locked -- package --binary "target/release/job-harness$RELEASE_SUFFIX"

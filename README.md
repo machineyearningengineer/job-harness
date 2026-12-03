@@ -59,7 +59,13 @@ For an always-on server, follow [docs/LINUX-SERVER.md](docs/LINUX-SERVER.md), th
 
 ## How it compares
 
-Unlike Career-Ops, auto-apply bots such as ApplyPilot and AIHawk, or a spreadsheet, Job Harness works with any agent, keeps one verified CV, and blocks double applies. [Full comparison](docs/COMPARISON.md).
+| | Job Harness | Career-Ops | Auto-apply bots (ApplyPilot, AIHawk) | Spreadsheets / Notion |
+|---|---|---|---|---|
+| Works with | Any agent: Claude Code, Codex, Cursor, Hermes, local models | Claude Code, Codex, OpenCode | One bot and provider | You |
+| CV | One verified master, tailored without new claims | A tailored PDF per job | Rewritten per job, can drift | Copy and paste |
+| Double applies | Blocked, even when a portal's answer was lost | You submit by hand | Best-effort logs | Your memory |
+| Interviews | Company brief plus a one-page brief before each call | Rubric, STAR stories, negotiation | Not covered | Loose notes |
+| Your data | Plain files in a folder you own | Local files | Plain-text configs | Usually a cloud service |
 
 ## Learn more
 
