@@ -978,6 +978,27 @@ fn attention_queue_only_claims_recorded_or_supplied_state() {
             .iter()
             .any(|item| item["kind"] == "supplied_mail")
     );
+
+    // Silent past the ghost window: off the daily list, still unresolved.
+    let mut state = h.load_state().unwrap();
+    let id = p["attempt_id"].as_str().unwrap();
+    state["attempts"][id]["began_at"] =
+        json!((chrono::Utc::now() - chrono::Days::new(31)).to_rfc3339());
+    h.commit(&mut state, &[]).unwrap();
+    let queue = call(&h, "review_queue", json!({"limit":50}));
+    assert_eq!(queue["counts"]["unknown_submissions"], 0);
+    assert_eq!(queue["counts"]["dormant_submissions"], 1);
+    assert!(
+        !queue["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "unknown_submission")
+    );
+    assert_eq!(
+        h.load_state().unwrap()["attempts"][id]["status"],
+        "submitting"
+    );
 }
 
 #[test]

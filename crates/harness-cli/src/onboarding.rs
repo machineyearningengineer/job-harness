@@ -44,7 +44,7 @@ pub fn plan(selected: &[String]) -> Result<Value> {
 
 pub fn prompt() -> Result<Vec<String>> {
     let catalog = catalog();
-    eprintln!("What would you like to do? The base toolkit is always included.");
+    eprintln!("Add any extras? Your workspace is always set up.");
     for (index, item) in catalog["optional"].as_array().unwrap().iter().enumerate() {
         eprintln!(
             "  {}. {} — {}",
@@ -53,7 +53,7 @@ pub fn prompt() -> Result<Vec<String>> {
             item["purpose"].as_str().unwrap()
         );
     }
-    eprint!("Choose numbers separated by spaces, or Enter for the base: ");
+    eprint!("Type numbers separated by spaces, or press Enter to skip: ");
     io::stderr().flush()?;
     let mut line = String::new();
     if io::stdin().read_line(&mut line)? == 0 {
@@ -156,7 +156,7 @@ pub fn demo(root: &Path) -> Result<Value> {
 
 pub fn text(data: &Value) -> String {
     let mut output = String::from(
-        "Job Harness\n\nThe native base includes your workspace, exact search, notes, recovery and agent tools.\n",
+        "Job Harness is set up.\n",
     );
     if let Some(workspace) = data["workspace"].as_str() {
         output.push_str(&format!("Workspace: {workspace}\n"));
@@ -174,9 +174,8 @@ pub fn text(data: &Value) -> String {
             ));
         }
     }
-    output.push_str("\nNo optional software was downloaded. Credentials and action permissions stay with your host.\n");
     if data["configured"] == true {
-        output.push_str("Run jh status, then jh connect mcp to wire your agent.\n");
+        output.push_str("\nNext: run jh connect mcp to connect your agent, or open the Job Harness app.\n");
     }
     output
 }
