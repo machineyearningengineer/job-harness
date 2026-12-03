@@ -2,7 +2,7 @@
   <img src="docs/assets/icon.svg" width="72" height="72" alt="Job Harness">
   <h1>Job Harness</h1>
   <p>Let your AI agent run your job search without applying twice or making things up.</p>
-  <p><a href="docs/assets/harness-explainer.mp4"><img src="docs/assets/harness-explainer.gif" width="200" alt="An agent on a harness, walked by its wrangler"></a><br><a href="docs/assets/harness-explainer.mp4">What's an agent harness? Watch the 30-second explainer</a> by <a href="https://x.com/i/status/2128236547602632704">Josie Kins</a></p>
+  <p><a href="https://cdn.jsdelivr.net/gh/machineyearningengineer/job-harness@main/docs/assets/harness-explainer.mp4"><img src="docs/assets/harness-explainer.gif" width="200" alt="An agent on a harness, walked by its wrangler"></a><br><a href="https://cdn.jsdelivr.net/gh/machineyearningengineer/job-harness@main/docs/assets/harness-explainer.mp4">What's an agent harness? Watch the 30-second explainer</a> by <a href="https://x.com/i/status/2128236547602632704">Josie Kins</a></p>
 </div>
 
 <p align="center">
