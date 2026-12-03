@@ -155,9 +155,7 @@ pub fn demo(root: &Path) -> Result<Value> {
 }
 
 pub fn text(data: &Value) -> String {
-    let mut output = String::from(
-        "Job Harness is set up.\n",
-    );
+    let mut output = String::from("Job Harness is set up.\n");
     if let Some(workspace) = data["workspace"].as_str() {
         output.push_str(&format!("Workspace: {workspace}\n"));
     }
@@ -175,7 +173,9 @@ pub fn text(data: &Value) -> String {
         }
     }
     if data["configured"] == true {
-        output.push_str("\nNext: run jh connect mcp to connect your agent, or open the Job Harness app.\n");
+        output.push_str(
+            "\nNext: run jh connect mcp to connect your agent, or open the Job Harness app.\n",
+        );
     }
     output
 }
