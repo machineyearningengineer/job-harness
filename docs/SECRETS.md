@@ -1,44 +1,31 @@
-# Ephemeral Secret Handoff
+# Secrets, connectors and browsers
 
-Job Harness **never** stores passwords, portal logins, or API tokens in your career workspace, Git history, SQLite ledger, or chat transcript.
+Job Harness never stores passwords, portal logins or API tokens in your workspace, git history, database or chat. Your agent host owns search, mail, calendar and browsing; Job Harness owns career state and the safety rules.
 
-When an agent legitimately needs a short-lived credential (for example, a Workday portal email + password or a one-time verification code):
+## One-time secrets
 
-1. **Self-serve email OTPs first:** If a verification code is sent to a mailbox the agent already has read access to (for example via connected Gmail/IMAP), the agent **must fetch the code from email itself first** rather than interrupting the user.
-2. **Escalate only when unreachable, with a bounded lease:** Only request human intervention when the credential is a password, SMS/authenticator code, or sent to an unlinked inbox. Requests carry a strict TTL/lease (default `300s`) — if unanswered within the wait window, the agent pauses only that single role and continues other work cleanly instead of stalling the whole batch.
-3. **Inside an ADE with native secrets (e.g. T3 Code):** Use the host ADE's built-in `request_secret` card first.
-4. **Inside Job Harness Desktop or standalone CLI (`Claude`, `Codex`, `Hermes`):** Use `jh secret` — an owner-only (`0700` dir / `0600` files) ephemeral vault in OS temp storage (`$TMPDIR/job-harness-secrets-<user>/`) with automatic self-destruction.
+When an agent needs a short-lived credential, such as a portal password or a verification code:
 
----
-
-## How It Works
+1. **Emailed codes first.** If the code goes to an inbox the agent can already read, it fetches the code itself instead of asking you.
+2. **Ask only when it must.** For a password, SMS or authenticator code, or an inbox it cannot read, it asks you. The request expires (default 5 minutes); if you don't answer, the agent pauses that one role and carries on with the rest.
+3. **Use the host's secret card if there is one** (for example T3 Code's `request_secret`).
+4. **Otherwise use `jh secret`** (desktop app or any CLI agent).
 
 ```text
-Agent requests secret (metadata only: label, reason, fields, TTL)
-   ↓
-Desktop GUI pops a focused Secret Modal (or CLI: `jh secret fulfill <id>`)
-   ↓  (password fields masked ••••••; never written to chat or metadata)
-User submits → one `0600` file per field armed with TTL countdown (default 5m)
-   ↓
-Agent reads once (`jh secret read <id> <field>` or `$(cat <path>)`)
-   ↓
-Immediate self-destruct: file overwritten with 0x00 bytes + unlinked
+Agent requests a secret (label, reason, fields, TTL; never the value)
+  → you enter it in the desktop Secret window or `jh secret fulfill <id>` (masked input)
+  → one 0600 file per field, with a countdown
+  → agent reads it once (`jh secret read <id> <field>`)
+  → the file is overwritten with zeros and deleted
 ```
 
-### Security & Visibility Guarantees
-
-- **Zero chat-history leakage:** Secret values never appear in prompts, tool arguments, Markdown notes, or `req-*.meta.json`.
-- **Owner-only temp storage:** Stored exclusively in OS temp space with `0700` directory and `0600` file permissions — outside your workspace repo.
-- **Single-use by default:** Reading a secret decrements `uses_remaining` and immediately zero-overwrites (`0x00`) and unlinks the payload file when exhausted.
-- **Strict TTL self-destruct:** Default `300s` (5 minutes, hard-capped at `900s`). Expired secrets are automatically overwritten and deleted on the next tick or sweep even if never read.
-- **Always visible & revocable:** While armed, the Desktop UI displays a live countdown badge (`🔒 <Label> · 4:42 · Destroy`) so you can detonate it with one click — and confirms with a toast once consumed and shredded.
-
----
-
-## CLI Usage
+- Values never appear in prompts, tool arguments, notes or request metadata.
+- Files live in owner-only temp storage (`$TMPDIR/job-harness-secrets-<user>/`, folder 0700, files 0600), outside your workspace.
+- Single use by default: the last read wipes the file.
+- Default lifetime 300 s, maximum 900 s; unread secrets are wiped when they expire.
+- While a secret is live, the desktop app shows a countdown badge with **Destroy**.
 
 ```sh
-# 1. Agent requests a portal login (returns request_id; never holds secrets)
 jh secret request \
   --label "Workday Sign-In" \
   --reason "Sign in to submit Senior Backend Engineer application" \
@@ -46,16 +33,38 @@ jh secret request \
   --field "email:Email:text" \
   --field "password:Password:secret" \
   --ttl 300
-
-# 2. Human fulfills privately in the Desktop Secret Modal (auto-opens)
-#    OR in any terminal with hidden input (no shell history):
-jh secret fulfill <request_id>
-
-# 3. Agent consumes once (or fetches 0600 file paths for `$(cat <file>)`)
-jh secret read <request_id> email
-jh secret read <request_id> password   # auto-shreds on final field read!
-
-# 4. Inspect active requests or immediately destroy
+jh secret fulfill <request_id>         # you, with hidden input
+jh secret read <request_id> email      # the agent
+jh secret read <request_id> password   # last field: wiped after this read
 jh secret list
 jh secret revoke <request_id>
 ```
+
+## Recommended connectors
+
+Every connector is optional and swappable.
+
+| Need | Default | Alternatives |
+|---|---|---|
+| Agent | Codex CLI, Claude Code or Hermes, using their own login | Cursor, OpenCode, a local OpenAI-compatible server |
+| Career ledger (required) | `jh connect mcp` | `jh` CLI |
+| Mail and calendar | A shared MCPorter gateway (Gmail + Google Calendar) | A Gmail or Outlook MCP in one agent |
+| Web search | The agent's built-in search | Exa, Brave, Tavily or Firecrawl MCP for bulk scouting |
+| Browser (job portals) | Your host's built-in browser, Hermes `browser_*` or Playwright MCP | Chrome DevTools on a dedicated job-search profile |
+| Passwords and codes | The host's `request_secret` or `jh secret` | Logging in yourself in the dedicated browser profile |
+
+Register mail and calendar once in MCPorter (`~/.mcporter/mcporter.json` or `~/.config/mcporter/mcporter.json`) so they keep working when you switch agents. A connector registered in one agent only (`~/.claude.json`, `~/.codex/config.toml`) shows as **In Claude only** / **In Codex only** in Settings → Tools & connectors.
+
+## Search first, browser only when needed
+
+Use web search and fetch for reading (most turns): it is fast, cheap and carries no login risk. Use a real browser only for JavaScript-heavy pages, filling application forms (Ashby, Greenhouse, Lever, Workday) or signed-in sites (LinkedIn, Wellfound).
+
+## Browser sessions
+
+**Never copy or export your personal browser's cookies.** On macOS that triggers Keychain prompts and looks like malware, and it would expose your bank, email and password manager to prompt injection from job listings.
+
+Instead:
+
+1. **Use a dedicated job-search profile:** Playwright or Chromium with its own `--user-data-dir` (e.g. `~/.local/share/job-harness/browser-profile`). Sign in once, by hand, to only the job sites you want automated.
+2. **Hand over for MFA, OAuth and CAPTCHAs:** the agent pauses, you finish the login in that tab, and it carries on.
+3. **Or attach to one tab** you choose (e.g. through a Chrome DevTools MCP), never the whole browser.

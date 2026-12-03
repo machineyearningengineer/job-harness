@@ -1,18 +1,23 @@
-# Evidence-linked CVs
+# CVs
 
-The optional generator combines typed JSON content with an embedded Typst template. Existing approved PDFs and custom Typst projects remain usable as primary CVs; no automatic conversion or wording change occurs.
+Job Harness can build a one-page PDF CV from JSON content where every line cites evidence in your workspace. It is optional: any approved PDF works as your primary CV.
 
-See [synthetic content](../examples/cv/selection.json) and its [one-page PDF](../examples/cv/example.pdf). Personal examples belong in your external workspace.
+See the fictional [example content](../examples/cv/selection.json) and its [PDF](../examples/cv/example.pdf).
 
 ```sh
-job-harness cv validate --input examples/cv/selection.json
-# Copy the example structure into your workspace and replace it with attributed facts.
-job-harness cv prepare --content content/cv.json --output output/cv.pdf
-job-harness cv build --content content/cv.json --output output/cv.pdf
+jh cv validate --input content/cv.json
+jh cv prepare --content content/cv.json --output output/cv.pdf   # no Typst needed
+jh cv build --content content/cv.json --output output/cv.pdf     # needs the typst executable
 ```
 
-Preparation validates the content, approval and evidence references and creates derived staging artifacts. Build additionally requires the host's `typst` executable. Theme controls include accent, font, margins and text sizes. The one-page default is checked after compilation. Candidate text is passed as JSON, never interpolated into Typst source.
+- **validate** checks the JSON shape of a file (path relative to where you run it).
+- **prepare** checks approvals and that every cited evidence file exists, then writes the data, the Typst template and a provenance manifest. Use it if your host compiles Typst itself.
+- **build** also runs Typst (pinned to 0.15.1) and rejects a result longer than one page.
 
-Use deterministic timestamps and supplied fonts for reproducible output. The compile root contains only staged template/data/fonts. Never regenerate an already frozen packet or overwrite the configured primary CV. Select a reviewed new PDF explicitly in workspace configuration.
+Neither step changes your configuration or overwrites your primary CV; to use a new PDF, review it and select it in `config/career-ledger.json`. Never regenerate a frozen application packet.
 
-Approval says the candidate has authorized wording; it does not independently verify a claim. Read the cited evidence and inspect the rendered PDF before an application uses it.
+**Layout options:** accent and ink colours, font, font size, margins and section spacing. Prefer shorter content to smaller type.
+
+**Reproducible output.** Builds use only the staged template, data and fonts (built-in fonts or your workspace `fonts/`; system fonts are ignored), with the approval date as the timestamp. The same content, fonts and compiler give the same PDF. Font limits: 100 files, 16 MiB each, 32 MiB total. Your text is passed as JSON, never pasted into Typst source.
+
+**Approval is not verification.** Approval means you authorised the wording; it does not prove the claim. Read the cited evidence and the rendered PDF before using it in an application.

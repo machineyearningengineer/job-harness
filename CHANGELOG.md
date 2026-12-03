@@ -5,6 +5,7 @@
 - **Old unknowns go quiet:** an application whose outcome is unknown and silent for `applied_ghost_days` (default 30) leaves the daily list and is counted as `dormant_submissions`. It stays unresolved, so it is still never applied to twice.
 - **`jh sync --keep this|backup`:** when both copies changed, pick the one to keep; the other is saved as a `replaced-*` branch on the backup.
 - **Plainer setup:** `jh setup` says what it did and what to run next.
+- **Shorter docs:** merged overlapping guides (backups and bundles are now `docs/BACKUP.md`, connectors and browser sessions are in `docs/SECRETS.md`) and renamed `docs/INTAKE.md` to `docs/NOTES.md`.
 
 ## 0.6.0 — Mail the agent can only ask for
 

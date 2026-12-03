@@ -36,7 +36,7 @@ With an existing approved CV, retain it first:
 jh --root "$HOME/Career/workspace" source import --input /path/to/approved-cv.pdf
 ```
 
-The result's `data.path` is the retained workspace-relative path and `data.sha256` identifies its exact bytes. Import preserves the original and a record of where it came from; it does not approve claims, extract facts or change the primary CV. After reviewing the PDF, set `primary_cv` in the private workspace's `config/career-ledger.json` to that returned path. Current source supports an imported PDF here; the unchanged v0.2.0 preview requires the [CV-path compatibility step](../../docs/INSTALL.md#v020-cv-path-compatibility).
+The result's `data.path` is the retained workspace-relative path and `data.sha256` identifies its exact bytes. Import preserves the original and a record of where it came from; it does not approve claims, extract facts or change the primary CV. After reviewing the PDF, set `primary_cv` in the private workspace's `config/career-ledger.json` to that returned path.
 
 Set `timezone` to your actual IANA timezone, such as `Europe/London` if appropriate. Paths in this configuration are relative to the **private workspace**, not the toolkit repository. Inspect the supported shape with `jh config-schema ledger`; keep credentials and model endpoints in the host instead.
 
@@ -94,4 +94,4 @@ Choose a [short workflow](workflows.md) for a note, a review, an application, an
 
 Use a full private workspace bundle to carry your history forward. A profile-only bundle omits application history. Restore to a new/empty separate folder and inspect it before removing anything. Bundles contain private plaintext data; protect them when sharing. Credentials and connector sessions stay in the host.
 
-[Backup format](../../docs/BUNDLES.md) · [Verify a backup and leave or switch tools](../../docs/INSTALL.md#leave-or-switch-tools)
+[Backup and moving](../../docs/BACKUP.md)
