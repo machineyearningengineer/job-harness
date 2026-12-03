@@ -639,11 +639,9 @@ mod tests {
             t.path().join("laptop"),
             t.path().join("server"),
         );
-        git(
-            t.path(),
-            &["init", "-q", "--bare", remote.to_str().unwrap()],
-        );
         let url = remote.to_str().unwrap();
+        // Name the branch: a clone of a bare repo on git's default `master` checks out nothing.
+        git(t.path(), &["init", "-q", "--bare", "-b", "main", url]);
         crate::onboarding::demo(&laptop).unwrap();
         assert_eq!(
             sync(&laptop, Some(url), false, None).unwrap()["committed"],
