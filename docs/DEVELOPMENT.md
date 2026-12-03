@@ -27,5 +27,6 @@ CI runs only when started by hand: dispatch `.github/workflows/ci.yml` and pick 
 
 1. Bump `version` in `Cargo.toml`, `apps/desktop/Cargo.toml` and `providers/local/native/Cargo.toml`, and refresh the lockfiles.
 2. Add `docs/releases/vX.Y.Z.md` and update `CHANGELOG.md`.
-3. Pass the checks above, commit, push `main`, and push tag `vX.Y.Z`.
-4. Dispatch `.github/workflows/release.yml` with `tag=vX.Y.Z` and `confirm_full_release=true`. It builds all five targets and publishes checksummed archives (`SHA256SUMS`).
+3. Pass the checks above, commit and push `main`.
+4. Test the release: dispatch `.github/workflows/release.yml` on `main` with `tag=vX.Y.Z` and `dry_run=true`. It builds every target and publishes nothing.
+5. Push tag `vX.Y.Z`, then dispatch `.github/workflows/release.yml` with `tag=vX.Y.Z` and `confirm_full_release=true`. It builds all five targets and publishes checksummed archives (`SHA256SUMS`).

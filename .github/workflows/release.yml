@@ -12,6 +12,11 @@ on:
         type: boolean
         required: true
         default: false
+      dry_run:
+        description: Test only. Build every target from the branch you run this on, then stop before publishing.
+        type: boolean
+        required: false
+        default: false
       prerelease:
         description: Mark release as prerelease
         type: boolean
@@ -20,7 +25,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ inputs.tag }}-${{ inputs.dry_run }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
@@ -35,14 +40,15 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       CONFIRMED: ${{ inputs.confirm_full_release }}
+      DRY_RUN: ${{ inputs.dry_run }}
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
     steps:
       # Fail loudly: a skipped run looks like a release that silently never happened.
       - name: Require explicit confirmation
         run: |
-          if [ "$CONFIRMED" != true ]; then
-            printf '%s\n' 'confirm_full_release was not ticked; nothing was built. Re-run with confirm_full_release=true.' >&2
+          if [ "$CONFIRMED" != true ] && [ "$DRY_RUN" != true ]; then
+            printf '%s\n' 'Neither confirm_full_release nor dry_run was ticked; nothing was built.' >&2
             exit 1
           fi
       - name: Validate an existing version tag
@@ -52,6 +58,7 @@ jobs:
             exit 1
           fi
       - name: Refuse an existing release before native builds
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -71,13 +78,15 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ inputs.dry_run && github.sha || format('refs/tags/{0}', inputs.tag) }}
           persist-credentials: false
       - name: Resolve one immutable source identity
         id: identity
         run: |
           commit=$(git rev-parse --verify HEAD)
-          test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$commit"
+          if [ "$DRY_RUN" != true ]; then
+            test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$commit"
+          fi
           test -z "$(git status --porcelain --untracked-files=normal)"
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
   build:
@@ -231,6 +240,7 @@ jobs:
           retention-days: 14
   publish:
     needs: [source, build]
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
