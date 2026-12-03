@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — Simple to set up, back up and move
 
+- **`jh setup`** makes `~/Career/workspace` by default and says what it did and what to run next.
+- **`jh sync --remote URL`** backs a new workspace up in one step. A stale copy's push is refused, `jh sync --pull` takes over only by fast-forward, and when both copies changed, `jh sync --keep this|backup` picks one and saves the other as a `replaced-*` branch.
+- **`jh open` remembers the last five servers** and reopens each in its own window; a second `jh open --ssh` opens beside the first.
 - **Old unknowns go quiet:** an application whose outcome is unknown and silent for `applied_ghost_days` (default 30) leaves the daily list and is counted as `dormant_submissions`. It stays unresolved, so it is still never applied to twice.
-- **`jh sync --keep this|backup`:** when both copies changed, pick the one to keep; the other is saved as a `replaced-*` branch on the backup.
-- **Plainer setup:** `jh setup` says what it did and what to run next.
-- **Shorter docs:** merged overlapping guides (backups and bundles are now `docs/BACKUP.md`, connectors and browser sessions are in `docs/SECRETS.md`) and renamed `docs/INTAKE.md` to `docs/NOTES.md`.
+- **Shorter README and docs:** backups and bundles are now `docs/BACKUP.md`, connectors and browser sessions are in `docs/SECRETS.md`, and `docs/INTAKE.md` is `docs/NOTES.md`.
+- An empty `XDG_CONFIG_HOME` counts as unset.
 
 ## 0.6.0 — Mail the agent can only ask for
 
