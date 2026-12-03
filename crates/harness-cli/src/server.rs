@@ -58,26 +58,49 @@ fn run(code: &str, command: &mut Command) -> anyhow::Result<String> {
 /// Checkpoint the SQLite WAL and commit any change under the exclusive coordinator
 /// lock, so no writer can change the ledger between fold and commit; push after
 /// releasing it.
-pub fn sync(root: &Path) -> anyhow::Result<Value> {
+///
+/// `remote` makes a workspace git-backed on first use (init, origin, upstream). `pull`
+/// takes the workspace over from another copy: a fast-forward only, so a copy with
+/// changes of its own is never overwritten. One copy is in use at a time; git's refusal
+/// of a stale push is the guard.
+pub fn sync(root: &Path, remote: Option<&str>, pull: bool) -> anyhow::Result<Value> {
     let root = root.canonicalize()?;
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
         command.arg("-C").arg(&root).args(args);
         command
     };
-    run(
+    if run(
         "sync_failed",
         &mut git(&["rev-parse", "--is-inside-work-tree"]),
     )
-    .map_err(|_| {
-        fail(
-            "sync_failed",
-            format!(
-                "{} is not a git repository; clone the ledger with git first.",
-                root.display()
-            ),
-        )
-    })?;
+    .is_err()
+    {
+        if remote.is_none() {
+            return Err(fail(
+                "sync_failed",
+                format!(
+                    "{} is not backed up yet. Create an empty private git repository, then run: jh sync --remote GIT-URL",
+                    root.display()
+                ),
+            ));
+        }
+        run("sync_failed", &mut git(&["init", "-q", "-b", "main"]))?;
+    }
+    if let Some(url) = remote {
+        match run("sync_failed", &mut git(&["remote", "get-url", "origin"])) {
+            Ok(current) if current == url => {}
+            Ok(current) => {
+                return Err(fail(
+                    "sync_failed",
+                    format!("This workspace already syncs to {current}."),
+                ));
+            }
+            Err(_) => {
+                run("sync_failed", &mut git(&["remote", "add", "origin", url]))?;
+            }
+        }
+    }
     let changed = {
         let _lock = WorkspaceLock::acquire(&root, true)?;
         state::checkpoint(&root)?;
@@ -102,9 +125,36 @@ pub fn sync(root: &Path) -> anyhow::Result<Value> {
                 commit.args(["commit", "-q", "-m", "Sync ledger"]),
             )?;
         }
+        if pull {
+            run("sync_failed", &mut git(&["fetch", "-q", "origin"]))?;
+            run("sync_failed", &mut git(&["merge", "-q", "--ff-only", "@{u}"])).map_err(|_| {
+                fail(
+                    "sync_diverged",
+                    "This copy and the other one both have changes the other lacks, so nothing was changed. Keep using the copy you trust.",
+                )
+            })?;
+        }
         changed
     };
-    run("sync_failed", &mut git(&["push", "-q"]))?;
+    let push = if remote.is_some() {
+        git(&["push", "-q", "-u", "origin", "HEAD"]).output()
+    } else {
+        git(&["push", "-q"]).output()
+    }
+    .map_err(|err| fail("sync_failed", err.to_string()))?;
+    if !push.status.success() {
+        let stderr = String::from_utf8_lossy(&push.stderr);
+        if stderr.contains("[rejected]") || stderr.contains("non-fast-forward") {
+            return Err(fail(
+                "sync_behind",
+                "Another computer saved newer changes, so this copy was not uploaded. Use the workspace on one computer at a time: to continue here, close it on the other computer, then run: jh sync --pull",
+            ));
+        }
+        return Err(fail(
+            "sync_failed",
+            format!("git push failed: {}", stderr.trim()),
+        ));
+    }
     let head = run("sync_failed", &mut git(&["rev-parse", "HEAD"]))?;
     Ok(json!({"workspace": root, "committed": changed, "pushed": true, "head": head}))
 }
@@ -272,35 +322,56 @@ fn app_args(
     Ok(args)
 }
 
-/// Start the desktop app on a server. The app opens and supervises its own SSH
-/// connection, so this only launches it.
+/// Start the desktop app on a server, in a window of its own beside any already open.
+/// The app opens and supervises its own SSH connection, so this only launches it. The
+/// arguments are remembered, so `jh open` alone, or clicking the app, reopens every
+/// recent server.
 pub fn open(
-    ssh: &str,
+    ssh: Option<&str>,
     identity: Option<&Path>,
     socket: Option<&str>,
     agents_socket: Option<&str>,
     owner: Option<&str>,
 ) -> anyhow::Result<Value> {
-    // Run the desktop binary itself, so two servers can be open at once. Prefer one
-    // next to this binary, then the macOS app bundle, then PATH.
+    let opens = match ssh {
+        Some(ssh) => {
+            let args = app_args(ssh, identity, socket, agents_socket, owner)?;
+            crate::host::recent_opens(Some(&args))?
+                .into_iter()
+                .take(1)
+                .collect()
+        }
+        None => crate::host::recent_opens(None)?,
+    };
+    if opens.is_empty() {
+        return Err(fail(
+            "open_failed",
+            "No server opened yet. Run: jh open --ssh user@server",
+        ));
+    }
+    // Run the desktop binary itself, once per server, so each gets its own window. Prefer
+    // one next to this binary, then the macOS app bundle, then PATH.
     let sibling = std::env::current_exe()?.with_file_name("job-harness-desktop");
     let bundle = PathBuf::from("/Applications/Job Harness.app/Contents/MacOS/job-harness-desktop");
     let binary = [sibling, bundle]
         .into_iter()
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("job-harness-desktop"));
-    let mut app = Command::new(binary);
-    app.args(app_args(ssh, identity, socket, agents_socket, owner)?);
-    app.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    app.spawn().map_err(|err| {
-        fail(
-            "open_failed",
-            format!("The desktop app did not start ({err}). Install the Job Harness desktop app."),
-        )
-    })?;
-    Ok(json!({"ssh": ssh}))
+    for args in &opens {
+        Command::new(&binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                fail(
+                    "open_failed",
+                    format!("The desktop app did not start ({err}). Install the Job Harness desktop app."),
+                )
+            })?;
+    }
+    Ok(json!({"opened": opens}))
 }
 
 #[cfg(test)]
@@ -370,7 +441,7 @@ mod tests {
         );
         git(&ledger, &["push", "-q", "-u", "origin", "HEAD"]);
 
-        let first = sync(&ledger).unwrap();
+        let first = sync(&ledger, None, false).unwrap();
         assert_eq!(first["committed"], true);
         // The WAL was folded into the committed database file.
         let wal = ledger.join("applications/operations/harness.sqlite-wal");
@@ -396,7 +467,7 @@ mod tests {
         .unwrap();
         assert!(listed.lines().any(|path| path == state::DB_REL_PATH));
 
-        let second = sync(&ledger).unwrap();
+        let second = sync(&ledger, None, false).unwrap();
         assert_eq!(second["committed"], false);
         assert_eq!(second["head"], first["head"]);
     }
@@ -449,7 +520,11 @@ mod tests {
 
         let syncing = std::thread::spawn({
             let ledger = ledger.clone();
-            move || sync(&ledger).map(|_| ()).map_err(|err| err.to_string())
+            move || {
+                sync(&ledger, None, false)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            }
         });
         while !pushing.exists() {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -517,12 +592,54 @@ mod tests {
         assert!(unit.contains("WantedBy=default.target"));
     }
 
+    fn code(err: anyhow::Error) -> String {
+        err.downcast_ref::<HarnessError>().unwrap().code.clone()
+    }
+
+    /// One copy in use at a time: the first sync backs a new workspace up, the other
+    /// machine clones it, a stale copy's push is refused, and `--pull` takes over only
+    /// a copy with no changes of its own.
+    #[test]
+    fn sync_hands_a_workspace_over_between_machines() {
+        let t = tempfile::tempdir().unwrap();
+        let (remote, laptop, server) = (
+            t.path().join("remote.git"),
+            t.path().join("laptop"),
+            t.path().join("server"),
+        );
+        git(
+            t.path(),
+            &["init", "-q", "--bare", remote.to_str().unwrap()],
+        );
+        let url = remote.to_str().unwrap();
+        crate::onboarding::demo(&laptop).unwrap();
+        assert_eq!(sync(&laptop, Some(url), false).unwrap()["committed"], true);
+        git(t.path(), &["clone", "-q", url, server.to_str().unwrap()]);
+
+        std::fs::write(server.join("context/server-note.md"), "moved").unwrap();
+        sync(&server, None, false).unwrap();
+        std::fs::write(laptop.join("context/stale-note.md"), "late").unwrap();
+        assert_eq!(code(sync(&laptop, None, false).unwrap_err()), "sync_behind");
+        // The stale copy has its own change, so taking over would lose it.
+        assert_eq!(
+            code(sync(&laptop, None, true).unwrap_err()),
+            "sync_diverged"
+        );
+
+        let fresh = t.path().join("fresh");
+        git(t.path(), &["clone", "-q", url, fresh.to_str().unwrap()]);
+        std::fs::write(server.join("context/later.md"), "later").unwrap();
+        sync(&server, None, false).unwrap();
+        sync(&fresh, None, true).unwrap();
+        assert!(fresh.join("context/later.md").is_file());
+    }
+
     #[test]
     fn sync_outside_git_fails_clearly() {
         let t = tempfile::tempdir().unwrap();
-        let err = sync(t.path()).unwrap_err();
+        let err = sync(t.path(), None, false).unwrap_err();
         let err = err.downcast_ref::<HarnessError>().unwrap();
         assert_eq!(err.code, "sync_failed");
-        assert!(err.message.contains("not a git repository"));
+        assert!(err.message.contains("jh sync --remote"));
     }
 }

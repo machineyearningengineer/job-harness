@@ -52,8 +52,9 @@ enum Command {
     },
     /// Set up a private workspace and choose optional capabilities; never downloads them silently.
     Setup {
+        /// Default: ~/Career/workspace.
         #[arg(long)]
-        workspace: PathBuf,
+        workspace: Option<PathBuf>,
         #[arg(long)]
         capability: Vec<String>,
         /// Print the plan without creating a workspace or saving host settings.
@@ -187,18 +188,26 @@ enum Command {
         #[command(subcommand)]
         action: SecretCmd,
     },
-    /// Checkpoint SQLite, then commit any change and push a git-backed workspace.
-    Sync,
+    /// Back the workspace up to git: checkpoint SQLite, commit any change and push.
+    Sync {
+        /// First time only: an empty private git repository to back up to.
+        #[arg(long)]
+        remote: Option<String>,
+        /// Continue here after using the workspace on another computer: take its
+        /// newer copy (never overwrites changes made only here).
+        #[arg(long)]
+        pull: bool,
+    },
     /// Run this workspace on a Linux server as systemd user units (`jh serve` plus a 15-minute `jh sync`).
     Service {
         #[command(subcommand)]
         action: server::ServiceCommand,
     },
-    /// Open the desktop app on a server: it keeps its own SSH connection there.
+    /// Open the desktop app on a server, one window each: it keeps its own SSH connection there.
     Open {
-        /// SSH destination, for example user@server.
+        /// SSH destination, for example user@server. Default: reopen every recent server.
         #[arg(long)]
-        ssh: String,
+        ssh: Option<String>,
         #[arg(long)]
         identity: Option<PathBuf>,
         /// The server's `jh serve` socket (default: the one `jh service install` makes).
@@ -506,6 +515,10 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             if capability.is_empty() && !json && !plan && std::io::stdin().is_terminal() {
                 capability = onboarding::prompt()?;
             }
+            let workspace = workspace
+                .or_else(host::development_workspace)
+                .or_else(|| std::env::home_dir().map(|home| home.join("Career/workspace")))
+                .ok_or_else(|| HarnessError::new("invalid_arguments", "Pass --workspace PATH."))?;
             let data = onboarding::setup(&workspace, &capability, plan)?;
             if json {
                 return Ok(Some(success(data)));
@@ -560,7 +573,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             owner,
         } => {
             return Ok(Some(success(server::open(
-                &ssh,
+                ssh.as_deref(),
                 identity.as_deref(),
                 socket.as_deref(),
                 agents_socket.as_deref(),
@@ -850,7 +863,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         }
         Command::Context { action } => context::execute(&root, action).await?,
         Command::Secret { action } => handle_secret_cmd(action)?,
-        Command::Sync => server::sync(&root)?,
+        Command::Sync { remote, pull } => server::sync(&root, remote.as_deref(), pull)?,
         Command::Schemas { .. }
         | Command::ConfigSchema { .. }
         | Command::Configure { .. }

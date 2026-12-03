@@ -14,15 +14,12 @@ git clone <ledger-git-url> "$HOME/ledger"
 ~/.local/bin/jh --root "$HOME/ledger" service install
 ```
 
-For a brand-new ledger with no history yet, create it and push once by hand so
-`jh sync` has an upstream branch to push to:
+For a brand-new ledger, create an empty private git repository, then back it up
+once; later runs of `jh sync` push to it:
 
 ```sh
 ~/.local/bin/jh --root "$HOME/ledger" init
-git -C "$HOME/ledger" init -b main
-git -C "$HOME/ledger" remote add origin <ledger-git-url>
-git -C "$HOME/ledger" add -A && git -C "$HOME/ledger" commit -m "New ledger"
-git -C "$HOME/ledger" push -u origin main
+~/.local/bin/jh --root "$HOME/ledger" sync --remote <ledger-git-url>
 ```
 
 `jh service install` writes three systemd **user** units to `~/.config/systemd/user/`
@@ -129,6 +126,16 @@ see `journalctl --user -u job-harness-sync`. The commit uses your git
 `user.name` and `user.email`, falling back to `Job Harness` and
 `job-harness@localhost` for whichever is not set.
 
+### Move between computers
+
+Use the ledger on one computer at a time. To move it, run `jh sync` where it is
+now and stop using it there (on a server, `systemctl --user stop job-harness
+job-harness-sync.timer`). On the other computer, `git clone` it the first time
+(then `jh setup --workspace PATH`), or run `jh sync --pull` in the copy it already
+has. Git is the guard: a copy that missed newer changes cannot push
+(`sync_behind`), and `--pull` only fast-forwards, so it never overwrites work
+(`sync_diverged` when both copies changed; keep the one you trust).
+
 ## Open it from your computer
 
 With `jh` and the desktop app installed locally (macOS or Linux):
@@ -140,7 +147,11 @@ jh open --ssh user@server
 Add `--identity ~/.ssh/key` if needed, and `--socket PATH` when the ledger's socket
 is not the `jh service install` one (for example `/run/job-harness/ledger/serve.sock`).
 `jh open` only starts the desktop app (`job-harness-desktop` next to `jh`, then
-`/Applications/Job Harness.app`, then `PATH`) with these arguments.
+`/Applications/Job Harness.app`, then `PATH`) with these arguments, in a window of
+its own: open a second server (another user on the same host, say) and both stay
+open. It remembers the last five servers' arguments (never credentials) in your
+host settings, so `jh open` alone, or clicking the app, reopens each in its own
+window.
 
 The app keeps its own SSH connection, as T3 Code and Hermes do: one OpenSSH
 ControlMaster per window (`ServerAliveInterval=15`, `ServerAliveCountMax=3`,

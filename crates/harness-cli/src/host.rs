@@ -20,6 +20,7 @@ pub fn settings_path() -> anyhow::Result<PathBuf> {
         return Ok(development.settings);
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(user_settings_base)
         .ok_or_else(|| {
@@ -72,6 +73,10 @@ fn read_selection(path: &Path, fallback: Option<&Path>) -> anyhow::Result<PathBu
             "This host reaches its workspace through jh serve, which only jh call and jh mcp use. Pass --root PATH for local commands.",
         )
         .into());
+    }
+    if data["schema_version"] == 1 && data["open"].is_array() && data["workspace"].is_null() {
+        // Only the desktop app's recent servers are saved here.
+        return read_selection(Path::new(""), fallback);
     }
     if data["schema_version"] != 1 || !data["workspace"].is_string() {
         return Err(HarnessError::new(
@@ -139,6 +144,32 @@ pub fn configure(root: &Path) -> anyhow::Result<Value> {
     Ok(
         json!({"workspace":root,"settings":path,"note":"Host-local path only. Credentials stay in the host's secure store."}),
     )
+}
+
+/// The servers the desktop app opened recently, newest first, as `jh open` arguments
+/// (destination, key path, socket paths; never credentials). A plain app launch reopens
+/// each in its own window; `jh configure` replaces the settings and so forgets them.
+/// `args` remembers one more, replacing an older entry for the same destination.
+pub fn recent_opens(args: Option<&[std::ffi::OsString]>) -> anyhow::Result<Vec<Vec<String>>> {
+    let path = settings_path()?;
+    let mut settings: Value = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({"schema_version": 1}));
+    let mut recent: Vec<Vec<String>> =
+        serde_json::from_value(settings["open"].take()).unwrap_or_default();
+    let Some(args) = args else { return Ok(recent) };
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    recent.retain(|old| old.get(1) != args.get(1));
+    recent.insert(0, args);
+    recent.truncate(5);
+    settings["open"] = json!(recent);
+    save(settings)?;
+    Ok(recent)
 }
 
 fn save(settings: Value) -> anyhow::Result<PathBuf> {

@@ -32,10 +32,10 @@ jh --help
 
 ## Step 2 — Initialize the private workspace
 
-Pick the workspace path the user requested (default: `$HOME/Career/workspace`). Never initialize inside a checkout of `job-harness`.
+Use the workspace path the user asked for; without one, `jh setup` uses `~/Career/workspace`. Never initialize inside a checkout of `job-harness`. It also saves the path, so later `jh` commands need no `--root`.
 
 ```sh
-jh setup --workspace "$HOME/Career/workspace" --json
+jh setup --json
 ```
 
 This creates:
@@ -50,7 +50,7 @@ This creates:
 Print the exact stdio MCP config (defaults to `--tool-profile focused`, which advertises the core tools and saves ~78% schema tokens; specialized tools load on demand via `inspect_tools`):
 
 ```sh
-jh --root "$HOME/Career/workspace" connect mcp
+jh connect mcp
 ```
 
 Wire it to the user's runtime:
@@ -104,5 +104,11 @@ Confirm:
 - `boot.data.clock` matches the user's timezone
 - `boot.data.daily_budget` reports their configured daily limit
 - `queue.data.needs_attention_now` and `queue.data.urgency_counts` return cleanly
+
+---
+
+## Step 6 — Offer a backup (optional)
+
+If the user wants a backup, or to use the workspace on another computer or a server, ask them for an **empty private** git repository URL (never create a public one) and run `jh sync --remote URL` once; afterwards `jh sync`. The workspace is used on one computer at a time: see [moving between computers](LINUX-SERVER.md#move-between-computers).
 
 Report the finished setup clearly to the user and ask what they want to tackle first (e.g., scouting roles, reviewing their inbox, or preparing for an upcoming interview).
