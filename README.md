@@ -2,6 +2,7 @@
   <img src="docs/assets/icon.svg" width="72" height="72" alt="Job Harness">
   <h1>Job Harness</h1>
   <p>Let your AI agent run your job search without applying twice or making things up.</p>
+  <p><a href="https://x.com/i/status/2128236547602632704">What's an agent harness? A 30-second explainer by Josie Kins ↗</a></p>
 </div>
 
 <p align="center">
@@ -56,18 +57,9 @@ Use your workspace on one computer at a time: `jh sync` here, then `git clone` i
 
 For an always-on server, follow [docs/LINUX-SERVER.md](docs/LINUX-SERVER.md), then `jh open --ssh you@server` opens it in the app.
 
-<details>
-<summary><strong>How it compares</strong></summary>
+## How it compares
 
-| | Job Harness | Auto-apply bots | Spreadsheets |
-|---|---|---|---|
-| Works with | Any agent: Claude Code, Codex, Cursor, Hermes, local models | One bot and provider | You |
-| CV | One verified master, tailored without new claims | Rewritten per job, can drift | Copy and paste |
-| Double applies | Blocked, even when a portal's answer was lost | Best-effort logs | Your memory |
-| Interviews | Company brief plus a one-page brief before each call | Not covered | Loose notes |
-| Your data | Plain files in a folder you own | Varies | Usually a cloud service |
-
-</details>
+Unlike Career-Ops, auto-apply bots such as ApplyPilot and AIHawk, or a spreadsheet, Job Harness works with any agent, keeps one verified CV, and blocks double applies. [Full comparison](docs/COMPARISON.md).
 
 ## Learn more
 
