@@ -1,6 +1,7 @@
-name: Manual verification
-# Owner-triggered only: commits, PRs and tags spend no Actions minutes.
+name: Verification
+# Every pull request runs the Linux checks; run it by hand for more platforms and options.
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       platforms:
@@ -31,7 +32,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: manual-ci-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
