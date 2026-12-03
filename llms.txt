@@ -12,14 +12,17 @@ Job Harness gives AI agents durable career memory and hard safety rails while ke
 - **Zero credentials in workspace:** Uses host CLI OAuth and an owner-only (`0600`) 1-use self-destructing ephemeral secret vault (`jh secret`) with TTL expiry.
 
 ## Quick start
-- Install CLI: `curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/job-harness/main/scripts/get.sh | sh`
-- Initialize workspace: `jh setup --workspace "$HOME/Career/workspace"`
-- Print MCP config: `jh --root "$HOME/Career/workspace" connect mcp`
-- Try desktop demo: `make desktop-demo`
 - Agent one-shot setup guide: https://raw.githubusercontent.com/machineyearningengineer/job-harness/main/docs/AGENT-SETUP.md
+- Install CLI: `curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/job-harness/main/scripts/get.sh | sh`
+- Create the workspace (`~/Career/workspace`): `jh setup`
+- Print MCP config: `jh connect mcp`
+- Back up to an empty private git repository: `jh sync --remote GIT-URL`, then `jh sync`
+- Move to another computer: `jh sync`, then `git clone` there; return with `jh sync --pull` (one computer at a time)
+- Open a server's workspace in the desktop app: `jh open --ssh user@server` (remembered; a plain launch reopens it)
 
 ## Key documentation
-- [README.md](README.md): Overview, comparison with Career-Ops, ApplyPilot, AIHawk, and spreadsheets, delegation modes, FAQ.
+- [README.md](README.md): The three ways to start, backup and moving between computers.
+- [docs/LINUX-SERVER.md](docs/LINUX-SERVER.md): Run it on an always-on server, sync, and open it from the desktop app over SSH.
 - [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Automated setup instructions for AI coding agents.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Rust crate structure, invariants, SQLite ledger, and MCP v2 contract.
 - [docs/AUTOMATION.md](docs/AUTOMATION.md): Delegation modes (Drafts only, Assisted, Autonomous) and fail-closed permissions.

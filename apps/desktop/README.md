@@ -20,4 +20,4 @@ cargo run --release --manifest-path apps/desktop/Cargo.toml -- --root "$HOME/Car
 cargo run --release --manifest-path apps/desktop/Cargo.toml -- --ssh user@server [--identity KEY] [--socket PATH]
 ```
 
-`jh serve` listens only on a Unix socket, whose file permissions decide who may call; there is no token. `--remote unix:PATH` opens a socket on this computer. Without arguments it opens what `jh configure` saved, including a `--remote` socket.
+`jh serve` listens only on a Unix socket, whose file permissions decide who may call; there is no token. `--remote unix:PATH` opens a socket on this computer. Without arguments it reopens each server `jh open` used recently, one window each, else what `jh configure` saved, including a `--remote` socket.

@@ -41,6 +41,26 @@ fn settings(env: &dyn Fn(&str) -> Option<String>) -> serde_json::Value {
         .unwrap_or_default()
 }
 
+/// What each window opens. A plain launch (clicking the app) reopens every server `jh open`
+/// used recently, one window each, unless the environment chooses a workspace.
+fn launches(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<String>> {
+    if args.len() > 1
+        || set(env("JOB_HARNESS_REMOTE_URL")).is_some()
+        || set(env("JOB_HARNESS_WORKSPACE")).is_some()
+    {
+        return vec![args];
+    }
+    let recent: Vec<Vec<String>> =
+        serde_json::from_value(settings(env)["open"].take()).unwrap_or_default();
+    if recent.is_empty() {
+        return vec![args];
+    }
+    recent
+        .into_iter()
+        .map(|saved| args.iter().take(1).cloned().chain(saved).collect())
+        .collect()
+}
+
 /// What to open: `--remote`/`--root`, then `JOB_HARNESS_REMOTE_URL`/`JOB_HARNESS_WORKSPACE`,
 /// then the remote or workspace saved by `jh configure`, then `~/Career/workspace`.
 fn resolve_target(
@@ -139,13 +159,20 @@ fn main() {
         }
         Some("--help" | "-h") => {
             println!(
-                "Job Harness desktop\n\nUsage: job-harness-desktop [--root PATH | --ssh USER@HOST [--identity KEY] [--socket PATH] [--agents-socket PATH] | --remote unix:PATH]\n\nWith --ssh, the app keeps its own SSH connection to that server, reaches its jh serve socket (--socket, default the one jh service install makes) and chats with the ACP agents of its jh agent-host (--agents-socket, default the one jh service install-agents makes); jh open passes these. With --remote unix:PATH, it opens a jh serve socket on this computer. Without arguments it opens what `jh configure` saved."
+                "Job Harness desktop\n\nUsage: job-harness-desktop [--root PATH | --ssh USER@HOST [--identity KEY] [--socket PATH] [--agents-socket PATH] | --remote unix:PATH]\n\nWith --ssh, the app keeps its own SSH connection to that server, reaches its jh serve socket (--socket, default the one jh service install makes) and chats with the ACP agents of its jh agent-host (--agents-socket, default the one jh service install-agents makes); jh open passes these. With --remote unix:PATH, it opens a jh serve socket on this computer. Without arguments it reopens each server jh open used recently, one window each, else what `jh configure` saved."
             );
             return;
         }
         _ => {}
     }
-    let args: Vec<String> = std::env::args().collect();
+    let mut launches = launches(std::env::args().collect(), &|key| std::env::var(key).ok());
+    // Each further server gets a process of its own, as a second `jh open` would.
+    for more in launches.drain(1..) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(&more[1..]).spawn();
+        }
+    }
+    let args = launches.remove(0);
     let target = match ssh_target(&args) {
         Some(Ok(target)) => Ok(target),
         Some(Err(err)) => Err(err.to_string()),
@@ -198,6 +225,34 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |key| vars.get(key).cloned()
+    }
+
+    #[test]
+    fn a_plain_launch_reopens_every_recent_server() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("job-harness")).unwrap();
+        std::fs::write(
+            dir.path().join("job-harness/settings.json"),
+            r#"{"schema_version":1,"open":[["--ssh","a@server","--identity","/k"],["--ssh","b@server"]]}"#,
+        )
+        .unwrap();
+        let config = dir.path().to_str().unwrap();
+        let saved = env(&[("XDG_CONFIG_HOME", config)]);
+        assert_eq!(
+            launches(args(&[]), &saved),
+            vec![
+                args(&["--ssh", "a@server", "--identity", "/k"]),
+                args(&["--ssh", "b@server"])
+            ]
+        );
+        // Explicit arguments and the environment still win.
+        assert_eq!(
+            launches(args(&["--root", "/w"]), &saved),
+            vec![args(&["--root", "/w"])]
+        );
+        let chosen = env(&[("XDG_CONFIG_HOME", config), ("JOB_HARNESS_WORKSPACE", "/w")]);
+        assert_eq!(launches(args(&[]), &chosen), vec![args(&[])]);
+        assert_eq!(launches(args(&[]), &env(&[])), vec![args(&[])]);
     }
 
     #[test]
