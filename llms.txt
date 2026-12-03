@@ -17,7 +17,7 @@ Job Harness gives AI agents durable career memory and hard safety rails while ke
 - Create the workspace (`~/Career/workspace`): `jh setup`
 - Print MCP config: `jh connect mcp`
 - Back up to an empty private git repository: `jh sync --remote GIT-URL`, then `jh sync`
-- Move to another computer: `jh sync`, then `git clone` there; return with `jh sync --pull` (one computer at a time)
+- Move to another computer: `jh sync`, then `git clone` there; return with `jh sync --pull` (one computer at a time); if both copies changed, `jh sync --keep this|backup`
 - Open a server's workspace in the desktop app: `jh open --ssh user@server` (remembered; a plain launch reopens it)
 
 ## Key documentation

@@ -197,6 +197,9 @@ enum Command {
         /// newer copy (never overwrites changes made only here).
         #[arg(long)]
         pull: bool,
+        /// When both copies changed: keep `this` one or the `backup`. The other is saved as a branch.
+        #[arg(long, value_parser = ["this", "backup"])]
+        keep: Option<String>,
     },
     /// Run this workspace on a Linux server as systemd user units (`jh serve` plus a 15-minute `jh sync`).
     Service {
@@ -863,7 +866,9 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         }
         Command::Context { action } => context::execute(&root, action).await?,
         Command::Secret { action } => handle_secret_cmd(action)?,
-        Command::Sync { remote, pull } => server::sync(&root, remote.as_deref(), pull)?,
+        Command::Sync { remote, pull, keep } => {
+            server::sync(&root, remote.as_deref(), pull, keep.as_deref())?
+        }
         Command::Schemas { .. }
         | Command::ConfigSchema { .. }
         | Command::Configure { .. }

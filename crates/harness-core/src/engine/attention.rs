@@ -63,10 +63,20 @@ impl Engine {
             })
             .collect();
         let mut items = vec![];
-        let mut counts = json!({"unknown_submissions":0,"reserved_attempts":0,"prepared_applications":0,"interviews":0,"supplied_mail":0,"pending_note_reviews":0});
+        let mut counts = json!({"unknown_submissions":0,"dormant_submissions":0,"reserved_attempts":0,"prepared_applications":0,"interviews":0,"supplied_mail":0,"pending_note_reviews":0});
         for attempt in state["attempts"].as_object().unwrap().values() {
             let status = SubmissionState::parse(&attempt["status"])?;
             if !status.unresolved() {
+                continue;
+            }
+            // An unknown outcome left silent past the ghost window leaves the daily list.
+            // The attempt itself stays unresolved, so duplicate protection still holds.
+            if status != SubmissionState::Reserved
+                && parse_checked_days_ago(attempt.get("began_at").and_then(Value::as_str), today)
+                    .is_some_and(|days| days >= applied_ghost_days)
+            {
+                counts["dormant_submissions"] =
+                    json!(counts["dormant_submissions"].as_u64().unwrap_or(0) + 1);
                 continue;
             }
             let kind = if status == SubmissionState::Reserved {

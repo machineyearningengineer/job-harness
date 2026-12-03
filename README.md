@@ -1,37 +1,49 @@
 <div align="center">
   <img src="docs/assets/icon.svg" width="72" height="72" alt="Job Harness">
   <h1>Job Harness</h1>
-  <p>A private job-search tracker your AI agent works in. It remembers every application, keeps your CV truthful and stops double-applies. Everything stays in one folder you own.</p>
+  <p>Let your AI agent run your job search without applying twice or making things up.</p>
 </div>
 
 <p align="center">
   <img src="docs/assets/showcase-brief.png" alt="The Job Harness desktop app with agent chat, application board and interview brief (sample data)" width="100%">
 </p>
 
+## How it works
+
+<p align="center">
+  <img src="docs/assets/product-flow.svg" alt="Find and vet roles, prepare the CV and brief, review and submit, track honestly" width="100%">
+</p>
+
+1. **Find.** It checks the job boards you name and drops roles that miss your salary, location or avoid list, or that you already have.
+2. **Prepare.** It tailors your master CV using only facts you approved, and writes a company brief.
+3. **Apply.** You choose how much it does alone; each application is capped per day and never retried while its outcome is unknown.
+4. **Track.** Replies, interviews and rejections land on one board, with a one-page brief before each interview.
+
+<p align="center">
+  <img src="docs/assets/delegation-modes.svg" alt="Three modes: Drafts only (default), Assisted, Autonomous" width="100%">
+</p>
+
+<details>
+<summary><strong>Watch the walkthrough</strong></summary>
+<p align="center"><img src="docs/assets/demo.gif" alt="Animated walkthrough of the desktop app" width="100%"></p>
+</details>
+
 ## Get started
 
-Pick one.
-
-**Ask your agent** (Claude Code, Codex, Cursor, Hermes or any other). Paste this:
+Paste this into your agent (Claude Code, Codex, Cursor, Hermes or any other):
 
 ```text
 Read https://raw.githubusercontent.com/machineyearningengineer/job-harness/main/docs/AGENT-SETUP.md and set up Job Harness for me.
 ```
 
-**Or install it yourself** (macOS or Linux):
+Or install it yourself on macOS or Linux ([other options](docs/INSTALL.md)):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/job-harness/main/scripts/get.sh | sh
 jh setup
 ```
 
-`jh setup` makes your workspace in `~/Career/workspace` and says how to connect your agent. Homebrew, Windows and other options: [docs/INSTALL.md](docs/INSTALL.md).
-
-**Or just open the app.** Download Job Harness from [Releases](https://github.com/machineyearningengineer/job-harness/releases) and click **Try with sample data**. It is unsigned, so the first time right-click it and choose **Open**.
-
-## Every day
-
-Ask your agent what needs attention today, or open the app.
+Or download the app from [Releases](https://github.com/machineyearningengineer/job-harness/releases) and click **Try with sample data** (first time: right-click it and choose **Open**).
 
 ## Back up, move, or run it on a server
 
@@ -40,9 +52,22 @@ jh sync --remote git@github.com:you/my-career.git   # once, to an empty private 
 jh sync                                             # any time after
 ```
 
-Use your workspace on one computer at a time. To move it, run `jh sync`, then on the other computer `git clone` it into `~/Career/workspace` and run `jh setup`. Coming back to a copy you used before: `jh sync --pull`.
+Use your workspace on one computer at a time: `jh sync` here, then `git clone` it into `~/Career/workspace` there and run `jh setup`. Back on a copy you used before, run `jh sync --pull`; if both copies changed, pick one with `jh sync --keep this` or `--keep backup` and the other is saved as a branch.
 
-To keep it on an always-on server, follow [docs/LINUX-SERVER.md](docs/LINUX-SERVER.md). Then `jh open --ssh you@server` opens it in the app, and clicking the app reopens it.
+For an always-on server, follow [docs/LINUX-SERVER.md](docs/LINUX-SERVER.md), then `jh open --ssh you@server` opens it in the app.
+
+<details>
+<summary><strong>How it compares</strong></summary>
+
+| | Job Harness | Auto-apply bots | Spreadsheets |
+|---|---|---|---|
+| Works with | Any agent: Claude Code, Codex, Cursor, Hermes, local models | One bot and provider | You |
+| CV | One verified master, tailored without new claims | Rewritten per job, can drift | Copy and paste |
+| Double applies | Blocked, even when a portal's answer was lost | Best-effort logs | Your memory |
+| Interviews | Company brief plus a one-page brief before each call | Not covered | Loose notes |
+| Your data | Plain files in a folder you own | Varies | Usually a cloud service |
+
+</details>
 
 ## Learn more
 

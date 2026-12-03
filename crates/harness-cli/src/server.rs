@@ -63,7 +63,14 @@ fn run(code: &str, command: &mut Command) -> anyhow::Result<String> {
 /// takes the workspace over from another copy: a fast-forward only, so a copy with
 /// changes of its own is never overwritten. One copy is in use at a time; git's refusal
 /// of a stale push is the guard.
-pub fn sync(root: &Path, remote: Option<&str>, pull: bool) -> anyhow::Result<Value> {
+/// `keep` settles copies that both changed: "this" uploads this copy, "backup" takes the
+/// uploaded one. The copy that loses is kept as a `replaced-<commit>` branch.
+pub fn sync(
+    root: &Path,
+    remote: Option<&str>,
+    pull: bool,
+    keep: Option<&str>,
+) -> anyhow::Result<Value> {
     let root = root.canonicalize()?;
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
@@ -125,19 +132,44 @@ pub fn sync(root: &Path, remote: Option<&str>, pull: bool) -> anyhow::Result<Val
                 commit.args(["commit", "-q", "-m", "Sync ledger"]),
             )?;
         }
-        if pull {
+        if pull || keep.is_some() {
             run("sync_failed", &mut git(&["fetch", "-q", "origin"]))?;
-            run("sync_failed", &mut git(&["merge", "-q", "--ff-only", "@{u}"])).map_err(|_| {
-                fail(
-                    "sync_diverged",
-                    "This copy and the other one both have changes the other lacks, so nothing was changed. Keep using the copy you trust.",
-                )
-            })?;
+        }
+        // Save the losing copy as a branch on the backup before replacing it.
+        let save = |rev: &str| -> anyhow::Result<()> {
+            let short = run("sync_failed", &mut git(&["rev-parse", "--short", rev]))?;
+            let target = format!("{rev}:refs/heads/replaced-{short}");
+            run("sync_failed", &mut git(&["push", "-q", "origin", &target]))?;
+            Ok(())
+        };
+        match keep {
+            Some("backup") => {
+                save("HEAD")?;
+                run("sync_failed", &mut git(&["reset", "-q", "--hard", "@{u}"]))?;
+            }
+            Some("this") => save("@{u}")?,
+            Some(other) => {
+                return Err(fail(
+                    "invalid_arguments",
+                    format!("--keep takes this or backup, not {other}"),
+                ));
+            }
+            None if pull => {
+                run("sync_failed", &mut git(&["merge", "-q", "--ff-only", "@{u}"])).map_err(|_| {
+                    fail(
+                        "sync_diverged",
+                        "This copy and the backup both changed, so nothing was changed. Pick the one to keep: jh sync --keep this, or jh sync --keep backup. The other is saved as a branch on the backup, not deleted.",
+                    )
+                })?;
+            }
+            None => {}
         }
         changed
     };
     let push = if remote.is_some() {
         git(&["push", "-q", "-u", "origin", "HEAD"]).output()
+    } else if keep == Some("this") {
+        git(&["push", "-q", "--force-with-lease"]).output()
     } else {
         git(&["push", "-q"]).output()
     }
@@ -441,7 +473,7 @@ mod tests {
         );
         git(&ledger, &["push", "-q", "-u", "origin", "HEAD"]);
 
-        let first = sync(&ledger, None, false).unwrap();
+        let first = sync(&ledger, None, false, None).unwrap();
         assert_eq!(first["committed"], true);
         // The WAL was folded into the committed database file.
         let wal = ledger.join("applications/operations/harness.sqlite-wal");
@@ -467,7 +499,7 @@ mod tests {
         .unwrap();
         assert!(listed.lines().any(|path| path == state::DB_REL_PATH));
 
-        let second = sync(&ledger, None, false).unwrap();
+        let second = sync(&ledger, None, false, None).unwrap();
         assert_eq!(second["committed"], false);
         assert_eq!(second["head"], first["head"]);
     }
@@ -521,7 +553,7 @@ mod tests {
         let syncing = std::thread::spawn({
             let ledger = ledger.clone();
             move || {
-                sync(&ledger, None, false)
+                sync(&ledger, None, false, None)
                     .map(|_| ())
                     .map_err(|err| err.to_string())
             }
@@ -613,31 +645,49 @@ mod tests {
         );
         let url = remote.to_str().unwrap();
         crate::onboarding::demo(&laptop).unwrap();
-        assert_eq!(sync(&laptop, Some(url), false).unwrap()["committed"], true);
+        assert_eq!(
+            sync(&laptop, Some(url), false, None).unwrap()["committed"],
+            true
+        );
         git(t.path(), &["clone", "-q", url, server.to_str().unwrap()]);
 
         std::fs::write(server.join("context/server-note.md"), "moved").unwrap();
-        sync(&server, None, false).unwrap();
+        sync(&server, None, false, None).unwrap();
         std::fs::write(laptop.join("context/stale-note.md"), "late").unwrap();
-        assert_eq!(code(sync(&laptop, None, false).unwrap_err()), "sync_behind");
+        assert_eq!(
+            code(sync(&laptop, None, false, None).unwrap_err()),
+            "sync_behind"
+        );
         // The stale copy has its own change, so taking over would lose it.
         assert_eq!(
-            code(sync(&laptop, None, true).unwrap_err()),
+            code(sync(&laptop, None, true, None).unwrap_err()),
             "sync_diverged"
         );
 
         let fresh = t.path().join("fresh");
         git(t.path(), &["clone", "-q", url, fresh.to_str().unwrap()]);
         std::fs::write(server.join("context/later.md"), "later").unwrap();
-        sync(&server, None, false).unwrap();
-        sync(&fresh, None, true).unwrap();
+        sync(&server, None, false, None).unwrap();
+        sync(&fresh, None, true, None).unwrap();
         assert!(fresh.join("context/later.md").is_file());
+
+        // Settle the split: keep this copy, and the backup's version survives as a branch.
+        sync(&laptop, None, false, Some("this")).unwrap();
+        std::fs::write(fresh.join("context/fresh-note.md"), "mine").unwrap();
+        sync(&fresh, None, true, Some("backup")).unwrap();
+        assert!(fresh.join("context/stale-note.md").is_file());
+        assert!(!fresh.join("context/later.md").exists());
+        let branches = Command::new("git")
+            .args(["--git-dir", url, "branch", "--list", "replaced-*"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&branches.stdout).lines().count(), 2);
     }
 
     #[test]
     fn sync_outside_git_fails_clearly() {
         let t = tempfile::tempdir().unwrap();
-        let err = sync(t.path(), None, false).unwrap_err();
+        let err = sync(t.path(), None, false, None).unwrap_err();
         let err = err.downcast_ref::<HarnessError>().unwrap();
         assert_eq!(err.code, "sync_failed");
         assert!(err.message.contains("jh sync --remote"));

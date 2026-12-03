@@ -134,7 +134,8 @@ job-harness-sync.timer`). On the other computer, `git clone` it the first time
 (then `jh setup --workspace PATH`), or run `jh sync --pull` in the copy it already
 has. Git is the guard: a copy that missed newer changes cannot push
 (`sync_behind`), and `--pull` only fast-forwards, so it never overwrites work
-(`sync_diverged` when both copies changed; keep the one you trust).
+(`sync_diverged` when both copies changed: run `jh sync --keep this` or
+`--keep backup`, and the other copy is saved as a `replaced-*` branch).
 
 ## Open it from your computer
 

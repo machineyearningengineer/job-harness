@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Old unknowns go quiet:** an application whose outcome is unknown and silent for `applied_ghost_days` (default 30) leaves the daily list and is counted as `dormant_submissions`. It stays unresolved, so it is still never applied to twice.
+- **`jh sync --keep this|backup`:** when both copies changed, pick the one to keep; the other is saved as a `replaced-*` branch on the backup.
+- **Plainer setup:** `jh setup` says what it did and what to run next.
+
 ## 0.6.0 — Mail the agent can only ask for
 
 - **`mail` in `jh serve`:** Gmail and Google Calendar through Executor, with the credential held by the server's user (`jh mail connect --account EMAIL`, a device-code sign-in; `--dry-run` to try it). Reading, drafting and archiving always run. `gmail.send`, `calendar.respond` and `calendar.createEvent` run only when the owner asked for them: in the chat message they just typed (relayed by the app through the owner login, plainly asking for that action and naming everyone it reaches, once per message), or by approving the ask it otherwise becomes (a send is also saved as a draft) answered `needs_owner` with the reason. Writes take only their own fields. Every ask, approval and outcome is recorded in the ledger (`mail_gate` events). Without a connection nothing changes.
