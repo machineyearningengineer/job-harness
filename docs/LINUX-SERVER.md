@@ -100,7 +100,33 @@ jh service install-agents --agent hermes="hermes acp"
 
 This starts `job-harness-agents.service`, which runs `jh agent-host --socket $XDG_RUNTIME_DIR/job-harness-agents.sock --agent NAME=COMMAND` (repeat `--agent` for more; each runs with `sh -lc`). The socket is 0600, so only you can use it. The app forwards it over the same SSH connection (`--agents-socket PATH` for another) and chats with the first agent that starts.
 
-The server, not the app, owns each turn:
+### Connect an ACP client
+
+Use `jh acp --agent NAME` as the client's stdio command. For a remote host use
+`ssh -T -o ForwardAgent=no user@server 'exec ~/.local/bin/jh acp --agent NAME'`.
+Choose any name registered above. Only the chosen agent starts. Sign in on
+the server first. The client can list, load and resume sessions when the
+agent supports those methods. Reconnect with the same session ID after a
+disconnect. Never replay a prompt to find out if it finished.
+
+The host ignores client launch paths and MCP commands. Pin a working directory
+with `--cwd /absolute/path`. To add session-specific tools, pass
+`--mcp-config /absolute/path/servers.json` with a trusted array like this.
+
+```json
+[{"name":"tools","command":"/usr/local/bin/latch","args":["mcp","serve"]}]
+```
+
+Each new, loaded or resumed attachment gets a fresh UUID in
+`_meta["org.job-harness/acp-session"]` and `ACP_SESSION_TAG` on its configured
+stdio servers. Agents must support per-session MCP and honor the server
+configuration for Latch and Browser Relay to receive it. The UUID helps
+match operator cards and browser events. ACP permission answers never decide
+Latch gates.
+
+### Session lifetime
+
+The server owns each turn.
 
 - A turn keeps going while the app is closed or offline; on reconnect the app picks up where it left off. Each session keeps its last 1,000 events (up to 4 MB).
 - If the host restarts, the turn in flight is lost; agents that support `session/load` (Hermes does) keep the conversation.
