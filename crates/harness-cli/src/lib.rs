@@ -127,6 +127,9 @@ enum Command {
     Connect {
         #[arg(value_parser=["mcp"])]
         target: String,
+        /// Print a combined MCP config, including the active local Relay when preferred.
+        #[arg(long)]
+        servers: bool,
         #[arg(long, value_enum, default_value = "focused")]
         tool_profile: Profile,
     },
@@ -712,12 +715,24 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         }
         Command::Connect {
             target: _,
+            servers,
             tool_profile,
         } => {
             let root = root.canonicalize()?;
             Engine::open(&root)?;
             let executable = std::env::current_exe()?;
-            job_harness_protocol::mcp_connection(&executable, &root, tool_profile.name())
+            let ledger =
+                job_harness_protocol::mcp_connection(&executable, &root, tool_profile.name());
+            if servers {
+                let settings = job_harness_core::workspace::settings(&root)?;
+                browser::servers(
+                    ledger,
+                    settings["preferred_browser"].as_str(),
+                    browser::available(),
+                )
+            } else {
+                ledger
+            }
         }
         Command::Workspace { action } => match action {
             Workspace::Export {

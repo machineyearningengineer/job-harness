@@ -9,7 +9,7 @@
   <img src="docs/assets/showcase-brief.png" alt="The Job Harness desktop app with agent chat, application board and interview brief (sample data)" width="100%">
 </p>
 
-[Watch a browser or take control with Browser Relay](docs/BROWSER-RELAY.md)
+[Watch your agent, take over and hand back the same tab](docs/BROWSER-RELAY.md) with Browser Relay. It’s a separate install and the default when connected. You can also use your own browser tools.
 
 ## How it works
 

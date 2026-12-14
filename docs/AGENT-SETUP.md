@@ -34,7 +34,7 @@ Use the path the user asks for (`--workspace PATH`); the default is `~/Career/wo
 
 ## 3. Connect your agent
 
-`jh connect mcp` prints the stdio MCP config. Its default `--tool-profile focused` lists only the core tools (about 78% fewer schema tokens); the rest load on demand through `inspect_tools`.
+Use `jh connect mcp --servers` and install the returned `data.mcpServers` entries in your host. The ledger is always included. For browser work on macOS or Linux, prefer [Browser Relay](BROWSER-RELAY.md) when available. Start `jh browser serve` once on the browser host, then regenerate the config. If the user chose another provider, keep it. Plain `jh connect mcp` still prints the ledger entry alone. Its default `--tool-profile focused` lists only the core tools (about 78% fewer schema tokens); the rest load on demand through `inspect_tools`.
 
 | Agent | How to connect |
 |---|---|

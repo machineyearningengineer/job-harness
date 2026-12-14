@@ -1,32 +1,37 @@
 # Browser handoff
 
-[Browser Relay](https://github.com/machineyearningengineer/browser-relay) is an optional companion. The ledger has no browser or cookie access. Use a separate browser host account for each candidate. A cooperating agent must use the relay exclusively for this session. Direct browser access bypasses its control checks.
+[Browser Relay](https://github.com/machineyearningengineer/browser-relay) runs the browser. Job Harness keeps the application record and enforces one submission. Your agent connects to both. Each project installs and upgrades separately.
 
-## Start on the browser host
+## Connect once
 
-Install the [relay](https://github.com/machineyearningengineer/browser-relay#quick-start) on PATH. Run these commands in separate terminals, or manage the first as a user service.
+1. [Install Relay](https://github.com/machineyearningengineer/browser-relay/blob/main/docs/INSTALL.md) on the browser host and on any viewing computer. Put it on PATH. Use a separate host account per candidate.
+2. Run `jh browser serve` on the browser host. Keep it running. For uploads, add `--uploads /dedicated/approved` and put only reviewed files there.
+3. On the same host, run `jh connect mcp --servers`. Copy `data.mcpServers` to your agent. It includes the ledger and, when the local jobs socket is available, `jh browser mcp`. Restart the agent after configuration changes. Check `browser_status` before inspecting.
+4. Use **Browser** in the desktop app for the default jobs session, or run `jh browser view`. A remote desktop connection forwards the viewer over SSH.
+
+Leave `preferred_browser` null in `config/career-ledger.json` to prefer a connected Relay. Set it to your host's adapter name, such as `playwright` or `cdp`, to use that integration instead. Configure that adapter in your host. Headless is a display mode. A bare driver needs its own tools and won't provide Relay's exclusive handoff. Never attach two drivers to the same session.
+
+## Pause one application
+
+For isolation, pass the same record path to every command. The path selects a persistent profile by digest. It grants no authority. Existing per-run sessions still accept `--run-id ID` instead.
 
 ```sh
-jh browser serve
-jh browser view
+# Browser host, separate processes
+jh browser serve --application applications/example.md
+jh browser mcp --application applications/example.md  # agent's stdio command
+
+# Operator's computer
+jh browser watch --application applications/example.md --ssh user@host --open
 ```
 
-Use the desktop **Browser** button or **Open browser handoff** in the command palette for the default jobs session. If the desktop was opened over SSH, it forwards the viewer through the existing private connection. For a standalone viewer use `jh browser view --ssh user@host` and optionally `--identity PATH`. Keep the viewer process running while attached.
+Omit `--ssh` locally. Use `--identity PATH` with SSH when needed. Watch subscribes to MCP Events, checks for an existing pause and prints an alert. macOS and Linux also attempt a desktop notification. With `--open` it switches to the matching viewer on the first pause. Restart watch after closing that viewer. Without it, watch keeps listening. Use `jh browser view` to connect directly.
 
-To separate concurrent runs, append the same `--run-id ID` to serve, view, status and mcp. Use the ID returned by start_run. Each name selects a separate persistent profile. A session name provides no submission authority. The desktop button targets the unscoped jobs session only.
+Inspect, use the current epoch and one-use ticket, then call `browser_handoff` with the epoch and a purpose of `authentication`, `verification` or `question`. No private text belongs in a notification. The agent can keep preparing other roles in the same run while this browser waits. Use independent sessions within the concurrency limit. Only use `wait: true` for blocking handback or a dedicated approval client.
 
-## Connect an agent
+After explicit handback, inspect again and compare the form to the prepared packet. A viewer disconnect leaves control paused. A browser restart may lose drafts. Never infer submission from a click or event. Keep `prepare_application`, `begin_submission`, a single submit and `finish_submission` in the ledger. Reconcile any uncertain result before proceeding.
 
-Configure a second stdio MCP server alongside the ledger. The browser host owns the browser, including uploads. To share approved files, pass `--uploads /path/to/approved` to serve. Expose only a dedicated directory of reviewed files.
+## Passkeys
 
-```json
-{"mcpServers":{"jobs-browser":{"command":"jh","args":["browser","mcp"]}}}
-```
+For a new workflow requiring local credentials, run `jh browser serve --passkeys` on the machine with Chrome and your provider. With a remote agent, use `jh browser duplex --passkeys --ssh user@host` instead and give the agent the printed temporary MCP connection. Approve in the actual Chrome window and hand back explicitly.
 
-Call browser_inspect, then act using the returned epoch and latest ticket. Use browser_handoff when a human must drive. The viewer takes control and explicitly hands it back. A disconnect during human control pauses the session. After handback, inspect the current page and compare it to the prepared packet before acting. An operator might already have submitted.
-
-Browser Relay records whether an action ran. Only employer evidence can confirm an application. Keep prepare_application, begin_submission, a single submit and finish_submission in the ledger. Treat any ambiguous submission as outcome_unknown and reconcile it. A browser restart can preserve cookies while losing unsaved page state.
-
-## Local browser, remote agent
-
-Run `jh browser serve` locally, then `jh browser duplex --ssh user@host`. Use the printed Browser Relay MCP command on the agent host for this connection. Watch with the local viewer. Closing the tunnel disconnects the agent. Reinspect on reconnect. A live form stays on the machine where it opened.
+An existing remote tab stays on its host. Use a site's own device flow or [participating-site approval](https://github.com/machineyearningengineer/browser-relay/blob/main/docs/HANDOFF.md#dedicated-approval-client). Universal passkey redirection is unavailable.

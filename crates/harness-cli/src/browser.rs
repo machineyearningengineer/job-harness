@@ -1,13 +1,46 @@
 //! Browser Relay is an optional host process. It never receives ledger settings.
 use clap::{Args, ValueEnum};
 use job_harness_core::HarnessError;
-use std::{path::PathBuf, process::Command};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+pub fn servers(ledger: Value, preference: Option<&str>, active: bool) -> Value {
+    let mut config = json!({"mcpServers":{"job-harness":ledger}});
+    if active && matches!(preference, None | Some("browser-relay")) {
+        config["mcpServers"]["browser-relay"] = json!({"command":config["mcpServers"]["job-harness"]["command"],"args":["browser","mcp"]});
+    }
+    config
+}
+
+#[cfg(unix)]
+pub fn available() -> bool {
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|p| {
+        p.join("browser-relay")
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }) && UnixStream::connect(PathBuf::from(home).join(".browser-relay/jobs/agent.sock")).is_ok()
+}
+#[cfg(not(unix))]
+pub fn available() -> bool {
+    false
+}
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq)]
 pub(crate) enum Action {
     Serve,
     View,
     Status,
+    /// Subscribe to control changes and notify on human handoff.
+    Watch,
     Mcp,
     Duplex,
 }
@@ -19,6 +52,18 @@ pub(crate) struct Browser {
     /// Isolate the browser under this run ID. Omit for the desktop's jobs session.
     #[arg(long)]
     run_id: Option<String>,
+    /// Stable application record path. Only a digest is sent to the browser host.
+    #[arg(long, conflicts_with = "run_id")]
+    application: Option<String>,
+    /// Start dedicated local Chrome with system passkeys (serve or duplex).
+    #[arg(long)]
+    passkeys: bool,
+    /// Open the matching viewer on the first pause (watch only).
+    #[arg(long)]
+    open: bool,
+    /// Print a private viewer file for an embedded host (view only).
+    #[arg(long)]
+    no_open: bool,
     /// Browser host for view, status or MCP. For duplex, the remote agent host.
     #[arg(long)]
     ssh: Option<String>,
@@ -36,9 +81,26 @@ impl Browser {
     fn command(&self) -> anyhow::Result<Command> {
         let invalid = |s| HarnessError::new("invalid_arguments", s);
         let name = match &self.run_id {
+            None if self.application.is_some() => {
+                let record = self.application.as_deref().unwrap();
+                if !record.starts_with("applications/")
+                    || !record.ends_with(".md")
+                    || record.contains('\\')
+                    || record.split('/').any(|s| matches!(s, "" | "." | ".."))
+                {
+                    return Err(
+                        invalid("Use the workspace-relative applications/record.md path.").into(),
+                    );
+                }
+                format!(
+                    "jobs-app-{}",
+                    &job_harness_core::domain::digest(record.as_bytes())[..24]
+                )
+            }
             None => "jobs".into(),
             Some(id)
                 if (1..=43).contains(&id.len())
+                    && !(id.starts_with("app-") && id.len() == 28)
                     && id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
@@ -58,8 +120,22 @@ impl Browser {
         {
             return Err(invalid("Run serve on the browser host. Only serve accepts --uploads. Duplex requires --ssh.").into());
         }
+        if (self.passkeys && !matches!(self.action, Action::Serve | Action::Duplex))
+            || (self.open && self.action != Action::Watch)
+            || (self.no_open && self.action != Action::View)
+        {
+            return Err(invalid(
+                "Use --passkeys with serve or duplex, --open with watch and --no-open with view.",
+            )
+            .into());
+        }
+        let action = if self.action == Action::Watch {
+            Action::Mcp
+        } else {
+            self.action
+        };
         let mut cmd = Command::new("browser-relay");
-        cmd.arg(self.action.to_possible_value().unwrap().get_name())
+        cmd.arg(action.to_possible_value().unwrap().get_name())
             .args(["--session", &name]);
         if let Some(ssh) = &self.ssh {
             cmd.arg("--ssh").arg(ssh);
@@ -70,10 +146,33 @@ impl Browser {
         if let Some(uploads) = &self.uploads {
             cmd.arg("--uploads").arg(uploads);
         }
+        if self.passkeys {
+            cmd.arg("--passkeys");
+        }
+        if self.no_open {
+            cmd.arg("--no-open");
+        }
         Ok(cmd)
     }
-    pub fn run(self) -> anyhow::Result<()> {
+    pub fn run(mut self) -> anyhow::Result<()> {
         let mut cmd = self.command()?;
+        if self.action == Action::Watch {
+            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+            let mut input = child.stdin.take().unwrap();
+            let result = watch(
+                BufReader::new(child.stdout.take().unwrap()),
+                &mut input,
+                self.open,
+                notify,
+            );
+            drop(input);
+            child.wait()?;
+            result?;
+            self.open = false;
+            self.action = Action::View;
+            cmd = self.command()?;
+            cmd.arg("--exit-on-close");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -91,6 +190,78 @@ impl Browser {
         }
     }
 }
+// Start the subscription before taking the status snapshot. This also catches
+// sessions already paused when a laptop connects or wakes up.
+fn watch(
+    reader: impl BufRead,
+    input: &mut impl Write,
+    open: bool,
+    mut alert: impl FnMut(&str),
+) -> anyhow::Result<()> {
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"events/stream","params":{"name":"browser.control","cursor":null}})
+    )?;
+    let mut paused = false;
+    for line in reader.lines() {
+        let msg: Value = serde_json::from_str(&line?)?;
+        if msg.get("error").is_some() || msg["result"]["isError"] == true {
+            anyhow::bail!("Browser Relay events unavailable. Check the session and Relay version.")
+        }
+        let data = match msg["method"].as_str() {
+            Some("notifications/events/active") => {
+                writeln!(
+                    input,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_status","arguments":{}}})
+                )?;
+                continue;
+            }
+            Some("notifications/events/event") if msg["params"]["name"] == "browser.control" => {
+                msg["params"]["data"].clone()
+            }
+            None if msg["id"] == 2 => serde_json::from_str(
+                msg["result"]["content"][0]["text"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Missing browser status"))?,
+            )?,
+            None if msg["id"] == 1 => break,
+            _ => continue,
+        };
+        let next = data["mode"] == "paused";
+        if next && !paused {
+            alert(match data["purpose"].as_str() {
+                Some("authentication") => "Sign-in requested",
+                Some("verification") => "Verification requested",
+                Some("question") => "An answer is needed",
+                _ if data["reason"] == "disconnect" => "Controller disconnected",
+                _ => "Browser paused for review",
+            });
+            if open {
+                return Ok(());
+            }
+        }
+        paused = next;
+    }
+    anyhow::bail!("Browser watch disconnected. Reconnect and check status before acting.")
+}
+
+fn notify(message: &str) {
+    println!("{message}");
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("osascript")
+        .args([
+            "-e",
+            &format!(r#"display notification "{message}" with title "Job Harness""#),
+        ])
+        .status();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("notify-send")
+        .args(["Job Harness", message])
+        .status();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +273,10 @@ mod tests {
             ssh: Some("user@host".into()),
             identity: Some("a key".into()),
             uploads: None,
+            application: None,
+            passkeys: false,
+            open: false,
+            no_open: false,
         };
         assert_eq!(
             b.command().unwrap().get_args().collect::<Vec<_>>(),
@@ -123,7 +298,62 @@ mod tests {
         b.ssh = None;
         b.identity = None;
         assert_eq!(b.command().unwrap().get_args().last().unwrap(), "jobs");
+        b.passkeys = true;
+        b.application = Some("applications/acme.md".into());
+        let first = b.command().unwrap();
+        let session = first.get_args().nth(2).unwrap();
+        assert!(first.get_args().any(|v| v == "--passkeys"));
+        assert!(!session.to_string_lossy().contains("acme"));
+        b.action = Action::Watch;
+        assert!(b.command().is_err());
+        b.passkeys = false;
+        assert_eq!(session, b.command().unwrap().get_args().nth(2).unwrap());
+        b.application = Some("applications/another.md".into());
+        assert_ne!(session, b.command().unwrap().get_args().nth(2).unwrap());
+        b.application = Some("applications/../escape.md".into());
+        assert!(b.command().is_err());
+        b.application = None;
         b.action = Action::Duplex;
         assert!(b.command().is_err());
+    }
+
+    #[test]
+    fn relay_choice_respects_legacy_clients_and_explicit_preferences() {
+        let ledger = json!({"command":"/opt/jh","args":["--root","private","mcp"]});
+        for (preference, active, selected) in [
+            (None, true, true),
+            (None, false, false),
+            (Some("playwright"), true, false),
+            (Some("browser-relay"), true, true),
+        ] {
+            let result = servers(ledger.clone(), preference, active);
+            assert_eq!(
+                result["mcpServers"].get("browser-relay").is_some(),
+                selected
+            );
+            if selected {
+                assert_eq!(
+                    result["mcpServers"]["browser-relay"]["args"],
+                    json!(["browser", "mcp"])
+                );
+            }
+        }
+    }
+    #[test]
+    fn notify_once_per_pause_without_page_data() {
+        let event = |data: Value| {
+            json!({"method":"notifications/events/event","params":{"name":"browser.control","data":data}}).to_string()
+        };
+        let lines=[json!({"method":"notifications/events/active"}).to_string(),json!({"id":2,"result":{"content":[{"text":"{\"mode\":\"paused\",\"purpose\":\"question\"}"}]}}).to_string(),event(json!({"mode":"paused"})),event(json!({"mode":"agent"})),event(json!({"mode":"paused","purpose":"private"}))].join("\n");
+        let mut messages = vec![];
+        assert!(
+            watch(lines.as_bytes(), &mut Vec::new(), false, |s| messages
+                .push(s.to_owned()))
+            .is_err()
+        );
+        assert_eq!(
+            messages,
+            ["An answer is needed", "Browser paused for review"]
+        );
     }
 }

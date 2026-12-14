@@ -40,7 +40,7 @@ Personal configuration lives in each ledger's `config/career-ledger.json`: timez
 
 ## Composable Host Contracts & Human Boundary
 
-Job Harness is a deterministic state, safety, and tool-contract engine — never locked to one model, browser driver, search provider, or scheduler. Any runtime adapter (Hermes `browser_exec`, Playwright MCP, Browserbase, Exa/Parallel/Context.dev MCP, Gmail/Calendar connectors) slots in as long as it fulfills the abstract capability contract (`web.read`, `browser.form`, `browser.upload`, `browser.submit`, `mail.search`, `mail.read`, `mail.send`, `mail.modify`, `calendar.read`, `calendar.book`).
+Job Harness is a deterministic state, safety, and tool-contract engine — never locked to one model, browser driver, search provider, or scheduler. Prefer Browser Relay for application work when connected, unless the user chose another browser. Any runtime adapter (Hermes `browser_exec`, Playwright MCP, Browserbase, Exa/Parallel/Context.dev MCP, Gmail/Calendar connectors) slots in as long as it fulfills the abstract capability contract (`web.read`, `browser.form`, `browser.upload`, `browser.submit`, `mail.search`, `mail.read`, `mail.send`, `mail.modify`, `calendar.read`, `calendar.book`).
 
 Keep the human-in-the-loop boundary explicit and **hand over results, not tasks**:
 - **Autonomous (when enabled in `permissions`):** scouting via any configured ingest source, deduplicating, preparing immutable packets, bounded portal submissions (and optional first-contact direct emails with zero-prior-Sent verification), email-code verification within an active attempt, inbox signal monitoring, and updating 2-layer company/round interview briefs.
