@@ -158,6 +158,7 @@ enum CommandAction {
     ToggleAttention,
     ToggleArchive,
     RefreshWorkspace,
+    OpenBrowser,
     ImportMasterCv,
     PassSecret,
     CopyTranscript,
@@ -2574,6 +2575,40 @@ impl JobHarnessApp {
         .detach();
     }
 
+    fn open_browser(&mut self, cx: &mut Context<Self>) {
+        let remote = matches!(self.client.target, WorkspaceTarget::Remote { .. });
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cmd = std::process::Command::new("browser-relay");
+                    cmd.args(["view", "--session", "jobs", "--exit-on-close"]);
+                    if remote {
+                        let tunnel = crate::ssh::tunnel()
+                            .ok_or("Use jh browser view --ssh HOST for this remote workspace.")?;
+                        cmd.arg("--viewer-socket").arg(tunnel.browser_socket()?);
+                    }
+                    let mut child = cmd
+                        .spawn()
+                        .map_err(|_| "Install browser-relay on PATH first.".to_string())?;
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    Ok::<_, String>(())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.set_toast(
+                    result
+                        .err()
+                        .unwrap_or_else(|| "Opening Browser Relay".into()),
+                    cx,
+                )
+            });
+        })
+        .detach();
+    }
+
     fn open_command_bar(&mut self, cx: &mut Context<Self>) {
         self.command_query.clear();
         self.command_index = 0;
@@ -2662,6 +2697,11 @@ impl JobHarnessApp {
                 "Board",
                 CommandAction::ToggleArchive,
             ),
+            (
+                "Open browser handoff",
+                "Browser Relay",
+                CommandAction::OpenBrowser,
+            ),
             ("Refresh workspace", "⌘R", CommandAction::RefreshWorkspace),
             (
                 "Pass a secret to agent…",
@@ -2734,6 +2774,7 @@ impl JobHarnessApp {
                 self.archive_anim_epoch = self.archive_anim_epoch.wrapping_add(1);
                 cx.notify();
             }
+            CommandAction::OpenBrowser => self.open_browser(cx),
             CommandAction::RefreshWorkspace => {
                 self.refresh_snapshot_async(true, cx);
             }
@@ -4384,6 +4425,19 @@ impl JobHarnessApp {
                                 this.open_command_bar(cx);
                             }))
                             .child("⌘K"),
+                    )
+                    .child(
+                        div()
+                            .id("browser-handoff")
+                            .px_2()
+                            .py_1()
+                            .rounded(theme::r_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::row_hover()))
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_browser(cx)))
+                            .child("Browser"),
                     )
                     // Icon-only Tidy button matching Bell, with crisp corner count badge when tidy_n > 0
                     .child(
@@ -13203,6 +13257,9 @@ impl JobHarnessApp {
                                                     }
                                                     CommandAction::ToggleArchive => {
                                                         "icons/archive.svg"
+                                                    }
+                                                    CommandAction::OpenBrowser => {
+                                                        "icons/external-link.svg"
                                                     }
                                                     CommandAction::RefreshWorkspace => {
                                                         "icons/refresh-cw.svg"
