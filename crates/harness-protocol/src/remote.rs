@@ -180,7 +180,7 @@ pub fn router(root: &Path) -> anyhow::Result<(Router, Option<RecommendedWatcher>
 type App = (Router, Option<RecommendedWatcher>, Arc<crate::mail::Mail>);
 
 fn app(root: &Path) -> anyhow::Result<App> {
-    let engine = Arc::new(Engine::open(root)?);
+    let engine = Arc::new(Engine::open(root)?.without_cli_fallback());
     let mail = Arc::new(crate::mail::Mail::new(
         crate::mail::config_path()?,
         engine.clone(),
@@ -442,6 +442,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(ok["ok"], true, "{ok}");
+        assert!(ok["data"]["cli_fallback"].is_null());
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o660);
         let refused = client.call("read_record", &json!({"path":"../x.md"})).await;

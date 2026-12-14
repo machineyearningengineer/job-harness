@@ -180,7 +180,7 @@ impl Engine {
             });
             p
         });
-        let binary = std::env::current_exe().ok();
+        let binary = self.cli_fallback.as_ref();
         let tz_name = s(&settings, "timezone")?;
         let tz = tz_name
             .parse::<chrono_tz::Tz>()
@@ -198,13 +198,35 @@ impl Engine {
             json!({"contract_version":"2.0","clock":clock,"daily_budget":daily_budget,"ledger":self.root,"settings":settings,"plan":route,"health":health,"available_capabilities":supplied,"missing_capabilities":missing,"configuration_issues":issues,"cli_fallback":binary.map(|p|json!({"command":p,"args":["--root",self.root.to_string_lossy(),"call"],"cwd":self.root})),"paths":{"toolkit":"embedded","contract":"docs/job-harness-contract.md","onboarding":"docs/job-harness-onboarding.md"}}),
         )
     }
-    pub(super) fn bootstrap_next(&self, args: &Value, data: &Value) -> Result<Vec<Value>> {
+    pub(super) fn bootstrap_next(
+        &self,
+        args: &Value,
+        data: &Value,
+        state: &Value,
+    ) -> Result<Vec<Value>> {
         let mut steps = vec![];
         if data["health"]["pipeline_stale"] == true {
             steps.push(json!({"tool":"rebuild_pipeline","arguments":{"idempotency_key":format!("repair:{}",domain::digest(&domain::encoded(&json!(pipeline::build(&self.root)?.records))?))},"reason":"Regenerate stale local views."}));
         }
         if args.get("operation").is_some() {
             steps.push(json!({"tool":"read_record","arguments":{"path":data["plan"]["skill"]},"reason":"Read the focused workflow."}));
+            if args["operation"] == "apply" {
+                let mut active = state["runs"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, r)| r["operation"] == "apply" && r["status"] == "running");
+                if let (Some((id, _)), None) = (active.next(), active.next()) {
+                    steps.push(json!({"tool":"get_run","arguments":{"run_id":id},"reason":"Check the active run's scope and attempts before starting another. Continue only if the user request matches."}));
+                }
+            }
+            let issues = data["configuration_issues"].as_array().unwrap();
+            let reads:Vec<_> = string_array(&data["plan"]["shared_reads"])?.into_iter()
+                .filter(|path| !issues.iter().any(|issue|issue["code"]=="missing_source" && issue["path"]==*path))
+                .take(20).enumerate().map(|(i,path)|json!({"id":format!("read{i}"),"tool":"read_record","arguments":{"path":path}})).collect();
+            if !reads.is_empty() {
+                steps.push(json!({"tool":"query_batch","arguments":{"steps":reads},"reason":"Read shared sources using these workspace-relative paths unchanged."}));
+            }
         }
         Ok(steps)
     }

@@ -1,6 +1,33 @@
 //! Bounded work intents and event history. Runs never grant external authority.
 use super::*;
 
+// Compare labels only. Keep the original scope intact for authorization checks.
+fn comparable_scope(scope: &Value) -> Value {
+    let mut key = scope.clone();
+    let sources: BTreeSet<_> = scope["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| {
+            if s.contains('/') || s.contains(':') {
+                s.to_owned()
+            } else {
+                s.replace('_', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+            }
+        })
+        .collect();
+    key["sources"] = json!(sources);
+    if key["dry_run"] == false {
+        key.as_object_mut().unwrap().remove("dry_run");
+    }
+    key
+}
+
 impl Engine {
     pub(super) fn active_run(&self, state: &Value, id: &str) -> Result<Value> {
         let run = state["runs"]
@@ -26,6 +53,24 @@ impl Engine {
                 "invalid_arguments",
                 "Apply runs need an explicit positive submission cap and source scope",
             ));
+        }
+        if op == "apply" {
+            let key = comparable_scope(scope);
+            for (id, run) in state["runs"].as_object().unwrap() {
+                if run["operation"] == op
+                    && run["status"] == "running"
+                    && (scope["since"].as_str().is_some_and(|date| !date.is_empty())
+                        || run["user_request"] == args["user_request"])
+                    && comparable_scope(&run["scope"]) == key
+                {
+                    return Err(Error::new(
+                        "invalid_state",
+                        format!(
+                            "Matching apply run {id} is active. Call get_run with run_id {id} and verify its scope and attempts before continuing."
+                        ),
+                    ));
+                }
+            }
         }
         let id = uuid::Uuid::new_v4().to_string();
         let run = json!({"id":id,"operation":op,"scope":scope,"user_request":args["user_request"],"status":"running","started_at":domain::now(),"ledger_revision":self.revision(),"ledger_dirty":self.dirty(),"settings":self.settings()?});

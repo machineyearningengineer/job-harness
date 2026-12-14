@@ -38,6 +38,92 @@ fn call(h: &Engine, tool: &str, args: Value) -> Value {
 fn start(h: &Engine, max: usize) -> String {
     call(h,"start_run",json!({"operation":"apply","scope":{"sources":["employer"],"max_submissions":max,"dry_run":false},"user_request":"Synthetic test","idempotency_key":"run"}))["run_id"].as_str().unwrap().into()
 }
+#[test]
+fn clients_can_follow_recovery_without_guessing_arguments() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    for (tool, args) in [
+        ("inspect_tools", json!({"tools":["read_record"]})),
+        ("inspect_tools", json!({"include_schemas":true})),
+        ("get_run", json!({"id":"unknown"})),
+        ("inspect_tools", json!({"names":["not_a_tool"]})),
+    ] {
+        let fail = h.call(tool, &args);
+        assert_eq!(fail["ok"], false);
+        let hint = &fail["next"][0];
+        assert_eq!(hint["tool"], "inspect_tools", "{fail}");
+        let result = call(&h, "inspect_tools", hint["arguments"].clone());
+        assert!(
+            result["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == tool)
+        );
+    }
+    let boot = h.call("bootstrap", &json!({"operation":"apply"}));
+    let steps = boot["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["tool"] == "query_batch")
+        .unwrap();
+    assert!(
+        steps["arguments"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["arguments"]["path"] == "applications/approved-answers.md")
+    );
+    call(&h, "query_batch", steps["arguments"].clone());
+    let denied = h.call(
+        "read_record",
+        &json!({"path":dir.path().join("applications/approved-answers.md")}),
+    );
+    assert_eq!(denied["error"]["code"], "path_denied");
+    assert_eq!(denied["next"][0]["tool"], "bootstrap");
+}
+
+#[test]
+fn overlapping_clients_cannot_reopen_an_active_apply_batch() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let a = json!({"operation":"apply","scope":{"sources":["employer_boards","referrals"],"since":"2026-01-01","max_submissions":3,"dry_run":false},"user_request":"Apply for three roles","idempotency_key":"first"});
+    let id = call(&h, "start_run", a.clone())["run_id"].clone();
+    let boot = h.call("bootstrap", &json!({"operation":"apply"}));
+    let hint = boot["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["tool"] == "get_run")
+        .unwrap();
+    assert_eq!(hint["arguments"]["run_id"], id);
+    call(&h, "get_run", hint["arguments"].clone());
+    let mut b = a.clone();
+    b["idempotency_key"] = json!("second");
+    b["scope"]["sources"] = json!(["Referrals", "employer boards"]);
+    b["user_request"] = json!("Resume the batch");
+    let denied = h.call("start_run", &b);
+    assert_eq!(denied["error"]["code"], "invalid_state", "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(id.as_str().unwrap())
+    );
+    assert_eq!(call(&h, "start_run", a)["run_id"], id);
+    let mut separate = b.clone();
+    separate["scope"]["company"] = json!("Other");
+    separate["idempotency_key"] = json!("third");
+    assert_ne!(call(&h, "start_run", separate)["run_id"], id);
+    call(
+        &h,
+        "finish_run",
+        json!({"run_id":id,"status":"completed","summary":"done","evidence":[],"idempotency_key":"close"}),
+    );
+    assert_ne!(call(&h, "start_run", b)["run_id"], id);
+}
+
 fn prepare(h: &Engine, run: &str, key: &str) -> Value {
     call(
         h,
@@ -1938,7 +2024,7 @@ fn an_unknown_salary_is_allowed_and_noted() {
         json!(["salary"])
     );
     // A day rate cannot be compared with an annual floor; it is noted, not refused.
-    let run2 = call(&h,"start_run",json!({"operation":"apply","scope":{"sources":["employer"],"max_submissions":1,"dry_run":false},"user_request":"Synthetic test","idempotency_key":"run2"}))["run_id"].as_str().unwrap().to_owned();
+    let run2 = call(&h,"start_run",json!({"operation":"apply","scope":{"sources":["employer"],"max_submissions":1,"dry_run":false},"user_request":"Test day-rate reporting","idempotency_key":"run2"}))["run_id"].as_str().unwrap().to_owned();
     call(
         &h,
         "cancel_reservation",
