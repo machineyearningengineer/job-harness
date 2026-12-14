@@ -232,6 +232,21 @@ enum Command {
         #[arg(long)]
         owner: Option<String>,
     },
+    /// Connect an ACP client over stdio to one configured agent on this host.
+    Acp {
+        /// Name registered with agent-host.
+        #[arg(long)]
+        agent: String,
+        /// Default: $XDG_RUNTIME_DIR/job-harness-agents.sock.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Fixed agent directory on this machine (defaults to the host user's home).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Trusted JSON array of stdio MCP servers on the agent machine.
+        #[arg(long)]
+        mcp_config: Option<PathBuf>,
+    },
     /// Keep ACP agents (Agent Client Protocol on stdio) running for the desktop app's
     /// chat, on a Unix socket only this user can reach. Turns go on while no app is
     /// attached and are replayed when it comes back.
@@ -478,6 +493,16 @@ fn input(path: Option<PathBuf>) -> anyhow::Result<Value> {
     Ok(value)
 }
 
+#[cfg(unix)]
+fn agent_socket(socket: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    Ok(match socket {
+        Some(socket) => socket,
+        None => std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| PathBuf::from(dir).join(server::AGENTS_SOCKET))
+            .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR is not set; pass --socket"))?,
+    })
+}
+
 async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
     // Agent-facing tool calls go to the configured jh serve unless --root picks a ledger.
     let remote = match &cli.command {
@@ -620,14 +645,27 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         #[cfg(not(unix))]
         Command::Presence { .. } => anyhow::bail!("jh presence needs Unix sockets"),
         #[cfg(unix)]
+        Command::Acp {
+            agent,
+            socket,
+            cwd,
+            mcp_config,
+        } => {
+            job_harness_protocol::acp::serve(
+                &agent_socket(socket)?,
+                &agent,
+                cwd.as_deref(),
+                mcp_config.as_deref(),
+            )
+            .await?;
+            return Ok(None);
+        }
+        #[cfg(not(unix))]
+        Command::Acp { .. } => anyhow::bail!("jh acp needs Unix sockets"),
+        #[cfg(unix)]
         Command::AgentHost { socket, agents } => {
             let agents = job_harness_protocol::agent_host::parse_agents(&agents)?;
-            let socket = match socket {
-                Some(socket) => socket,
-                None => std::env::var_os("XDG_RUNTIME_DIR")
-                    .map(|dir| PathBuf::from(dir).join(server::AGENTS_SOCKET))
-                    .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR is not set; pass --socket"))?,
-            };
+            let socket = agent_socket(socket)?;
             job_harness_protocol::agent_host::run(&socket, agents).await?;
             return Ok(None);
         }
@@ -898,6 +936,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         | Command::Open { .. }
         | Command::Mail { .. }
         | Command::Presence { .. }
+        | Command::Acp { .. }
         | Command::AgentHost { .. }
         | Command::Service { .. } => {
             unreachable!()
@@ -1038,7 +1077,7 @@ fn emit(text: &str) {
 
 pub async fn run() {
     let cli = Cli::parse();
-    let protocol = matches!(&cli.command, Command::Mcp { .. })
+    let protocol = matches!(&cli.command, Command::Mcp { .. } | Command::Acp { .. })
         || matches!(&cli.command,Command::Browser(b) if b.protocol());
     let result = match execute(cli).await {
         Ok(None) => return,

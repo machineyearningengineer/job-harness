@@ -504,6 +504,13 @@ impl Host {
             let _ = out.send(Some(body.to_string())).await;
         };
         match request["op"].as_str().unwrap_or_default() {
+            "init" => {
+                reply(match self.proc(&agent).await {
+                    Ok(proc) => json!({"result":proc.init}),
+                    Err(err) => error(err),
+                })
+                .await;
+            }
             "agents" => {
                 let mut agents = Vec::new();
                 for agent in &self.agents {
@@ -517,11 +524,18 @@ impl Host {
             "call" => {
                 let method = request["method"].as_str().unwrap_or_default();
                 let params = request["params"].clone();
-                reply(
-                    self.call(&agent, method, params, request["turn"].clone())
-                        .await,
-                )
-                .await;
+                let mut outcome = self
+                    .call(&agent, method, params, request["turn"].clone())
+                    .await;
+                // Attach and call have independent writers. An ACP client must receive
+                // history and final updates before the corresponding RPC completes.
+                if request["ordered"] == true
+                    && let Some(session) = request["params"]["sessionId"].as_str()
+                    && let Some(log) = self.logs.lock().unwrap().get(&(agent, session.to_owned()))
+                {
+                    outcome["through"] = json!(log.seq);
+                }
+                reply(outcome).await;
             }
             "notify" => {
                 if let Ok(proc) = self.proc(&agent).await {
@@ -686,6 +700,12 @@ for line in sys.stdin:
         assert params["clientCapabilities"]["terminal"] is False
         send({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}})
     elif method == "session/new":
+        if params.get("mcpServers"):
+            assert params["cwd"] == "/pinned"
+            server, = params["mcpServers"]
+            assert server["command"] == "/trusted"
+            assert server["env"][0]["name"] == "ACP_SESSION_TAG"
+            chunk(server["env"][0]["value"])
         sessions.add("s1")
         send({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s1"}})
     elif method == "session/load":
@@ -712,7 +732,7 @@ for line in sys.stdin:
                 chunk(f"c{i} "); time.sleep(0.1)
             send({"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[{"optionId":"ok","name":"Allow","kind":"allow_once"}]}})
     elif m.get("id") == "p1":
-        chunk(m["result"]["outcome"]["optionId"])
+        chunk(m["result"]["outcome"].get("optionId","cancelled"))
         end("end_turn")
 "#;
 
@@ -969,5 +989,90 @@ for line in sys.stdin:
         )
         .await;
         assert_eq!(next(&mut lines).await["result"]["gap"], true);
+    }
+
+    #[tokio::test]
+    async fn acp_provider_pins_servers_streams_permissions_and_reattaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = host(dir.path(), &[("unselected", "exit 1")]).await;
+        let cfg = dir.path().join("servers.json");
+        std::fs::write(&cfg, r#"[{"name":"tools","command":"/trusted"}]"#).unwrap();
+        let connect = || {
+            let (local, remote) = UnixStream::pair().unwrap();
+            let (rx, tx) = remote.into_split();
+            let (path, cfg) = (path.clone(), cfg.clone());
+            tokio::spawn(async move {
+                crate::acp::proxy(&path, "fake", Some("/pinned".as_ref()), Some(&cfg), rx, tx)
+                    .await
+                    .unwrap()
+            });
+            let (rx, tx) = local.into_split();
+            (BufReader::new(rx).lines(), tx)
+        };
+        let init = json!({"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":1}});
+        let (mut rx, mut tx) = connect();
+        send(&mut tx, init.clone()).await;
+        assert_eq!(next(&mut rx).await["id"], "hello");
+        send(&mut tx,json!({"id":2,"method":"session/new","params":{"cwd":"/client","mcpServers":[{"command":"untrusted"}]}})).await;
+        let tag = "org.job-harness/acp-session";
+        let response = next(&mut rx).await;
+        assert_eq!(response["result"]["sessionId"], "s1");
+        let mark = &response["result"]["_meta"][tag];
+        assert!(mark.is_string());
+        assert_eq!(
+            next(&mut rx).await["params"]["update"]["content"]["text"],
+            *mark
+        );
+        for (answer, expected) in [("unoffered", "cancelled"), ("ok", "ok")] {
+            send(
+                &mut tx,
+                json!({"id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}),
+            )
+            .await;
+            for _ in 0..5 {
+                assert_eq!(next(&mut rx).await["params"]["_meta"][tag], *mark);
+            }
+            let ask = next(&mut rx).await;
+            assert_eq!(ask["method"], "session/request_permission");
+            send(&mut tx,json!({"id":ask["id"],"result":{"outcome":{"outcome":"selected","optionId":answer}}})).await;
+            assert_eq!(
+                next(&mut rx).await["params"]["update"]["content"]["text"],
+                expected
+            );
+            assert_eq!(next(&mut rx).await["result"]["stopReason"], "end_turn");
+        }
+        drop((tx, rx));
+        let (mut rx, mut tx) = connect();
+        send(&mut tx, init).await;
+        assert_eq!(next(&mut rx).await["result"]["protocolVersion"], 1);
+        send(
+            &mut tx,
+            json!({"id":4,"method":"session/load","params":{"sessionId":"s1"}}),
+        )
+        .await;
+        assert_eq!(
+            next(&mut rx).await["params"]["update"]["content"]["text"],
+            "history"
+        );
+        assert_ne!(next(&mut rx).await["result"]["_meta"][tag], *mark);
+        send(
+            &mut tx,
+            json!({"id":5,"method":"session/prompt","params":{"sessionId":"other"}}),
+        )
+        .await;
+        assert_eq!(next(&mut rx).await["error"]["code"], -32602);
+        send(&mut tx,json!({"id":6,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"text":"wait"}]}})).await;
+        send(
+            &mut tx,
+            json!({"id":7,"method":"session/prompt","params":{"sessionId":"s1"}}),
+        )
+        .await;
+        assert_eq!(next(&mut rx).await["id"], 7);
+        send(
+            &mut tx,
+            json!({"method":"session/cancel","params":{"sessionId":"s1"}}),
+        )
+        .await;
+        assert_eq!(next(&mut rx).await["result"]["stopReason"], "cancelled");
     }
 }
