@@ -38,6 +38,7 @@ const ARTIFACT_ROOTS: &[&str] = &["applications", "output", "content"];
 
 pub struct Engine {
     root: PathBuf,
+    cli_fallback: Option<PathBuf>,
 }
 impl Engine {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -64,7 +65,15 @@ impl Engine {
                 ));
             }
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            cli_fallback: std::env::current_exe().ok(),
+        })
+    }
+    /// A remote caller cannot execute the server's binary or use its working directory.
+    pub fn without_cli_fallback(mut self) -> Self {
+        self.cli_fallback = None;
+        self
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -125,7 +134,22 @@ impl Engine {
                 let failed = data.get("failed_step").is_some_and(|x| !x.is_null());
                 json!({"schema_version":2,"ok":!failed,"data":data,"error":if failed{Some(json!({"code":"batch_failed","message":format!("Batch stopped at {}",data["failed_step"].as_str().unwrap_or_default()),"retryable":false,"recovery":recovery("batch_failed")}))}else{None},"next":next})
             }
-            Err(error) => self.error_envelope(error),
+            Err(error) => {
+                let mut out = self.error_envelope(error);
+                match out["error"]["code"].as_str() {
+                    Some("invalid_arguments") => {
+                        out["next"] = json!([{"tool":"inspect_tools","arguments":{"names":[tool],"include_schemas":true},"reason":"Use the declared input schema to correct the call."}])
+                    }
+                    Some("unknown_tool") => {
+                        out["next"] = json!([{"tool":"inspect_tools","arguments":{},"reason":"Choose a registered tool name."}])
+                    }
+                    Some("path_denied" | "missing_resource") if tool == "read_record" => {
+                        out["next"] = json!([{"tool":"bootstrap","arguments":{},"reason":"Use workspace-relative paths exactly as returned. Do not prepend the ledger directory."}])
+                    }
+                    _ => {}
+                }
+                out
+            }
         };
         if let Some(spec) = contracts::specs().get(tool)
             && let Err(validation) = contracts::validate(&spec["outputSchema"], &out)
@@ -207,7 +231,7 @@ impl Engine {
         };
         let data = self.compact(tool, raw, args, &state)?;
         let next = match tool {
-            "bootstrap" => self.bootstrap_next(args, &data)?,
+            "bootstrap" => self.bootstrap_next(args, &data, &state)?,
             "start_run" => vec![
                 json!({"tool":"query_batch","arguments":{"steps":[{"id":"answers","tool":"get_approved_answer","arguments":{"query":args["scope"].get("query").cloned().unwrap_or(json!("application"))}}]},"reason":"Retrieve only relevant answers/records; read complete sources before acting."}),
             ],
