@@ -1,4 +1,5 @@
 //! Native CLI: compact JSON for piping; help and progress never contaminate MCP.
+mod browser;
 mod context;
 mod daily;
 mod development;
@@ -40,6 +41,8 @@ impl Profile {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Host, watch or connect an agent to a persistent Browser Relay session.
+    Browser(browser::Browser),
     /// Create a searchable fictional workspace; refuses existing data and performs no external actions.
     Demo {
         #[arg(long)]
@@ -500,6 +503,10 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         };
     }
     match cli.command {
+        Command::Browser(browser) => {
+            browser.run()?;
+            return Ok(None);
+        }
         Command::Demo { workspace } => return Ok(Some(success(onboarding::demo(&workspace)?))),
         Command::Capabilities { json } => {
             let data = onboarding::catalog();
@@ -869,7 +876,8 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         Command::Sync { remote, pull, keep } => {
             server::sync(&root, remote.as_deref(), pull, keep.as_deref())?
         }
-        Command::Schemas { .. }
+        Command::Browser(_)
+        | Command::Schemas { .. }
         | Command::ConfigSchema { .. }
         | Command::Configure { .. }
         | Command::Open { .. }
@@ -1015,7 +1023,8 @@ fn emit(text: &str) {
 
 pub async fn run() {
     let cli = Cli::parse();
-    let protocol = matches!(&cli.command, Command::Mcp { .. });
+    let protocol = matches!(&cli.command, Command::Mcp { .. })
+        || matches!(&cli.command,Command::Browser(b) if b.protocol());
     let result = match execute(cli).await {
         Ok(None) => return,
         Ok(Some(value)) => value,

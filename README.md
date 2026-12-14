@@ -9,6 +9,8 @@
   <img src="docs/assets/showcase-brief.png" alt="The Job Harness desktop app with agent chat, application board and interview brief (sample data)" width="100%">
 </p>
 
+[Watch a browser or take control with Browser Relay](docs/BROWSER-RELAY.md)
+
 ## How it works
 
 <p align="center">

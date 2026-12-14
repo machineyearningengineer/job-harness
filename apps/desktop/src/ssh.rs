@@ -303,6 +303,20 @@ impl Tunnel {
         quiet(&mut command).map(|_| ())
     }
 
+    /// Only forward the human viewer socket. Browser availability never gates the ledger.
+    pub fn browser_socket(&self) -> Result<PathBuf, String> {
+        let path = self.local_socket(2);
+        if !path.exists() {
+            let home = quiet(&mut self.exec(r#"printf %s "$HOME""#))?;
+            let home = std::str::from_utf8(&home).map_err(|_| "Invalid remote home directory")?;
+            if !home.starts_with('/') || home.contains([':', '\n']) {
+                return Err("Invalid remote home directory".into());
+            }
+            self.forward(&path, &format!("{home}/.browser-relay/jobs/viewer.sock"))?;
+        }
+        Ok(path)
+    }
+
     fn check(&self) -> bool {
         let mut command = self.ssh();
         command.args(["-O", "check", &self.target]);
@@ -390,6 +404,12 @@ impl Tunnel {
 
     fn connect(&self) -> Result<Child, String> {
         let mut master = self.start_master()?;
+        // An old local listener disappears with its master.
+        let browser = self.local_socket(2);
+        if browser.exists() {
+            let _ = std::fs::remove_file(&browser);
+            let _ = self.browser_socket();
+        }
         let count = self.sockets.lock().unwrap().len();
         let forwarded = (0..count).try_for_each(|index| {
             let remote = self.remote_socket(index)?;
