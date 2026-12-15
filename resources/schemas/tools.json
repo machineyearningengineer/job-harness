@@ -361,7 +361,7 @@
     }
   },
   "read_record": {
-    "description": "Read complete allowlisted ledger text with its hash; no arbitrary filesystem access.",
+    "description": "Read complete allowlisted ledger text with its hash; no arbitrary filesystem access. For several records, send one query_batch of read_record steps instead of separate calls.",
     "inputSchema": {
       "type": "object",
       "properties": {
