@@ -114,12 +114,12 @@ impl Engine {
             .and_then(Value::as_str)
             .map(|op| self.plan(op, args.get("scope").cloned().unwrap_or(json!({}))))
             .transpose()?;
-        let health = self.compact(
-            "reconcile_tracker",
-            self.reconcile(state)?,
-            &json!({}),
-            state,
-        )?;
+        // Only reconcile works the unresolved rows; every other task gets their count.
+        let rows = match args.get("operation").and_then(Value::as_str) {
+            Some("reconcile") => json!({}),
+            _ => json!({"limit":0}),
+        };
+        let health = self.compact("reconcile_tracker", self.reconcile(state)?, &rows, state)?;
         let supplied: BTreeSet<String> = args
             .get("capabilities")
             .map(string_array)

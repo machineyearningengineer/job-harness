@@ -887,6 +887,15 @@ mod tests {
             .call("reconcile_tracker", &json!({}));
         assert_eq!(restored["ok"], true, "{restored}");
         assert_eq!(restored["data"]["unresolved_attempt_count"], 1);
+        let engine = crate::Engine::open(&dest).unwrap();
+        let inbox = engine.call("bootstrap", &json!({"operation":"review_inbox"}));
+        let health = &inbox["data"]["health"];
+        assert_eq!(health["unresolved_attempt_count"], 1, "{inbox}");
+        assert_eq!(health["unresolved_attempts"], json!([]));
+        assert_eq!(health["page"]["next_offset"], 0);
+        let reconcile = engine.call("bootstrap", &json!({"operation":"reconcile"}));
+        let rows = &reconcile["data"]["health"]["unresolved_attempts"];
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "{reconcile}");
     }
     #[test]
     fn profile_refuses_to_drop_unknown_attempts() {
