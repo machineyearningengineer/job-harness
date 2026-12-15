@@ -35,8 +35,9 @@ Fresh check through a mail-connected host:
 
 ```text
 Check recruiting mail since my last verified checkpoint, including general
-recruiter outreach and ongoing conversations. Read complete relevant messages
-and the latest thread, record actual coverage, and show what needs my reply.
+recruiter outreach and ongoing conversations. Read in full only messages that
+change a record, plus the latest thread message, record actual coverage, and
+show what needs my reply.
 Keep exact role attribution separate from archive eligibility. Prepare archive
 candidates for review; do not archive, send replies or apply.
 ```

@@ -14,7 +14,7 @@
     },
     "review_inbox": {
       "skill": ".agents/skills/application-email-review/SKILL.md",
-      "result": "Read full relevant mail, reconcile outcomes, save evidence and checkpoint; show reply queue with email links."
+      "result": "Classify mail from search pages, read in full only what changes a record, reconcile outcomes, save evidence and checkpoint; show reply queue with email links."
     },
     "tidy_inbox": {
       "skill": ".agents/skills/career-inbox-tidy/SKILL.md",
