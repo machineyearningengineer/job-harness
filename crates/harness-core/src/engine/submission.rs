@@ -644,7 +644,7 @@ impl Engine {
         {
             return Err(Error::new(
                 "invalid_state",
-                "Dry runs cannot reserve a real submission",
+                "Dry runs cannot reserve a real submission. A run without scope.dry_run=false is a dry run: finish this run, then start an apply run with scope.dry_run=false only when submitting is authorised",
             ));
         }
         self.check_scope(&run, &packet)?;

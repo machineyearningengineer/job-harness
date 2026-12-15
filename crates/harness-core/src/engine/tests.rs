@@ -2423,3 +2423,19 @@ fn board_reads_stay_fast_on_a_large_ledger() {
         );
     }
 }
+
+#[test]
+fn dry_run_refusal_names_the_scope_flag_that_allows_submitting() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = call(&h,"start_run",json!({"operation":"apply","scope":{"sources":["employer"],"max_submissions":1},"user_request":"Synthetic test","idempotency_key":"dry"}))["run_id"].as_str().unwrap().to_owned();
+    let fail = h.call("prepare_application",&json!({"run_id":run,"record":"applications/acme-engineer-123.md","company":"Acme","vacancy_url":"https://jobs.example.com/acme/123","source":"employer","posting_id":"123","cv_path":"output/cv.pdf","answers_path":"applications/answers.json","vacancy_text_path":"applications/vacancy.md","job":{"salary":"unknown","location":"London, UK","work_arrangement":"remote","office_days_per_week":0},"channel":"portal","idempotency_key":"prepare"}));
+    assert_eq!(fail["error"]["code"], "invalid_state", "{fail}");
+    assert!(
+        fail["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("scope.dry_run=false"),
+        "{fail}"
+    );
+}

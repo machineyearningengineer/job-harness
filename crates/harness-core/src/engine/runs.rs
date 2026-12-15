@@ -51,7 +51,7 @@ impl Engine {
         {
             return Err(Error::new(
                 "invalid_arguments",
-                "Apply runs need an explicit positive submission cap and source scope",
+                "Apply runs need scope.max_submissions >= 1 and non-empty scope.sources; add scope.dry_run=false only when submitting is authorised",
             ));
         }
         if op == "apply" {
