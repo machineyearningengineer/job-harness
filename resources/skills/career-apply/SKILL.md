@@ -13,7 +13,7 @@ Resolve the ledger root with bootstrap, then read its AGENTS.md, [operations gui
 
 For a large batch, follow the configured ledger’s parallel workflow if it has one. Give each worker a distinct claimed vacancy and browser tab, share one bounded run, and group `check_duplicate` steps into their own `query_batch` calls. Resume or reconcile existing claims and attempts before assigning the same vacancy again.
 
-Respect settings.preferred_browser. Otherwise prefer Browser Relay when connected. Check browser_status and browser_inspect before acting. Without Relay use the authorised host browser. Never switch tools around a paused, busy or disconnected session.
+Respect settings.preferred_browser. Otherwise prefer Browser Relay when connected. Check browser_status and browser_inspect before acting. Without Relay use the authorised host browser. Never switch tools around a paused, busy or disconnected session. Close tabs a site opened once you are done with them.
 
 For a human step call browser_handoff with the inspected epoch and purpose authentication, verification or question. Use wait=true for device approval. Otherwise return immediately, keep the application parked and prepare independent roles within the same run and concurrency cap. Use separate sessions for browser work on other roles. A control event is only a wake-up. Require explicit handback, inspect again, verify the answer and reconcile any possible submission before acting.
 

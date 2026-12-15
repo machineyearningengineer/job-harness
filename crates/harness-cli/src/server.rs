@@ -13,6 +13,7 @@ const UNITS: [&str; 3] = [
     "job-harness-sync.timer",
 ];
 const AGENTS_UNIT: &str = "job-harness-agents.service";
+const BROWSER_UNIT: &str = "job-harness-browser.service";
 /// The agent host's socket in the user's runtime directory (/run/user/UID, 0700).
 pub const AGENTS_SOCKET: &str = "job-harness-agents.sock";
 
@@ -28,8 +29,15 @@ pub enum ServiceCommand {
         #[arg(long = "agent", required = true)]
         agents: Vec<String>,
     },
-    /// Stop, disable and remove the units written by `install` and `install-agents`; the
-    /// ledger is not touched.
+    /// Write and enable a systemd user unit running `jh browser serve`, the jobs browser
+    /// that agents reach through `jh browser mcp`. Install Browser Relay first.
+    InstallBrowser {
+        /// Directory of reviewed files the browser may upload; created if missing.
+        #[arg(long)]
+        uploads: Option<PathBuf>,
+    },
+    /// Stop, disable and remove the units written by `install`, `install-agents` and
+    /// `install-browser`; the ledger and browser profiles are not touched.
     Uninstall,
 }
 
@@ -241,6 +249,23 @@ pub fn agents_unit(binary: &Path, agents: &[String]) -> String {
     )
 }
 
+/// The jobs browser's user unit. systemd's PATH lacks ~/.local/bin, so the unit carries
+/// the directory `browser-relay` was found in. It restarts even after a clean exit: the
+/// browser exits when its last tab is closed in the viewer.
+pub fn browser_unit(binary: &Path, relay_dir: &Path, uploads: Option<&Path>) -> String {
+    let path = format!("{}:/usr/local/bin:/usr/bin:/bin", relay_dir.display())
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    let uploads = uploads
+        .map(|dir| format!(" --uploads {}", unit_word(dir.display())))
+        .unwrap_or_default();
+    format!(
+        "[Unit]\nDescription=Job Harness jobs browser (Browser Relay)\n\n[Service]\nUMask=0077\nEnvironment=\"PATH={path}\"\nExecStart={} browser serve{uploads}\nRestart=always\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=12\n\n[Install]\nWantedBy=default.target\n",
+        unit_word(binary.display())
+    )
+}
+
 fn config_dir() -> anyhow::Result<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -313,12 +338,57 @@ pub fn service(
                 ]
             }))
         }
+        ServiceCommand::InstallBrowser { uploads } => {
+            let relay = std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths)
+                .find(|dir| dir.join("browser-relay").is_file())
+                .ok_or_else(|| {
+                    fail(
+                        "service_failed",
+                        "browser-relay is not on PATH. Install Browser Relay first: https://github.com/machineyearningengineer/browser-relay/blob/main/docs/INSTALL.md",
+                    )
+                })?;
+            let uploads = match uploads {
+                Some(dir) => {
+                    std::fs::create_dir_all(&dir)?;
+                    Some(dir.canonicalize()?)
+                }
+                None => None,
+            };
+            let binary = std::env::current_exe()?.canonicalize()?;
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join(BROWSER_UNIT),
+                browser_unit(&binary, &relay, uploads.as_deref()),
+            )?;
+            systemctl(&["daemon-reload"])?;
+            systemctl(&["enable", BROWSER_UNIT])?;
+            systemctl(&["restart", BROWSER_UNIT])?;
+            let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+            Ok(json!({
+                "unit": dir.join(BROWSER_UNIT),
+                "next": [
+                    "Check: jh browser status".to_owned(),
+                    "Regenerate agent config to include the browser: jh connect mcp --servers".to_owned(),
+                    format!("Keep it running after logout (needs root): sudo loginctl enable-linger {user}"),
+                    format!("Host settings such as BROWSER_RELAY_FULL go in a drop-in: systemctl --user edit {BROWSER_UNIT}"),
+                ]
+            }))
+        }
         ServiceCommand::Uninstall => {
             // Units may already be gone; removal below is what makes a re-run safe.
-            let _ = systemctl(&["disable", "--now", UNITS[0], UNITS[2], AGENTS_UNIT]);
+            let _ = systemctl(&[
+                "disable",
+                "--now",
+                UNITS[0],
+                UNITS[2],
+                AGENTS_UNIT,
+                BROWSER_UNIT,
+            ]);
             let _ = systemctl(&["stop", UNITS[1]]);
             let mut removed = Vec::new();
-            for name in UNITS.into_iter().chain([AGENTS_UNIT]) {
+            for name in UNITS.into_iter().chain([AGENTS_UNIT, BROWSER_UNIT]) {
                 if std::fs::remove_file(dir.join(name)).is_ok() {
                     removed.push(name);
                 }
@@ -622,6 +692,24 @@ mod tests {
             "ExecStart=\"/bin/jh\" agent-host --socket %t/job-harness-agents.sock --agent \"bot=hermes -p bot acp\" --agent \"x=run 100%%\"\n"
         ));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn the_browser_unit_finds_relay_and_quotes_uploads() {
+        let unit = browser_unit(
+            Path::new("/bin/jh"),
+            Path::new("/home/a/.local/bin"),
+            Some(Path::new("/home/a/up 100%")),
+        );
+        assert!(
+            unit.contains("Environment=\"PATH=/home/a/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n")
+        );
+        assert!(
+            unit.contains("ExecStart=\"/bin/jh\" browser serve --uploads \"/home/a/up 100%%\"\n")
+        );
+        assert!(unit.contains("Restart=always\n"));
+        let bare = browser_unit(Path::new("/bin/jh"), Path::new("/x"), None);
+        assert!(bare.contains("ExecStart=\"/bin/jh\" browser serve\n"));
     }
 
     fn code(err: anyhow::Error) -> String {
