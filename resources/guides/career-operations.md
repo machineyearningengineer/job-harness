@@ -43,6 +43,13 @@ Personal configuration lives in each ledger's `config/career-ledger.json`: timez
 
 Job Harness is a deterministic state, safety, and tool-contract engine — never locked to one model, browser driver, search provider, or scheduler. Prefer Browser Relay for application work when connected, unless the user chose another browser. Any runtime adapter (Hermes `browser_exec`, Playwright MCP, Browserbase, Exa/Parallel/Context.dev MCP, Gmail/Calendar connectors) slots in as long as it fulfills the abstract capability contract (`web.read`, `browser.form`, `browser.upload`, `browser.submit`, `mail.search`, `mail.read`, `mail.send`, `mail.modify`, `calendar.read`, `calendar.book`).
 
+Mail primitives describe behaviour, not a provider; bind each to the connector's widest call:
+- `mail.search`: one call returns a page of threads or messages, each with its immutable ID, sender, subject, date and snippet, plus a cursor for the next page. A search that returns only IDs is not this primitive on its own: pair it with the connector's batch metadata read, never one read per result.
+- `mail.read`: a full message or thread, for a result its snippet or thread position cannot settle.
+- `mail.modify`: one call archives or labels a list of IDs, so one approval covers the confirmed batch.
+- `mail.send`: one message, within the human boundary below.
+If a connector lacks a paged search with metadata or a batch modify, say what a large scan or tidy will cost in calls before starting it.
+
 Keep the human-in-the-loop boundary explicit and **hand over results, not tasks**:
 - **Autonomous (when enabled in `permissions`):** scouting via any configured ingest source, deduplicating, preparing immutable packets, bounded portal submissions (and optional first-contact direct emails with zero-prior-Sent verification), email-code verification within an active attempt, inbox signal monitoring, and updating 2-layer company/round interview briefs.
 - **Ready-to-approve ("just say yes"):** drafted recruiter/founder replies in the candidate's own voice (zero AI clichés), proposed calendar slots checked against live availability, and exact-message archive plans.
