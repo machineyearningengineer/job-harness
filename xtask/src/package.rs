@@ -297,7 +297,8 @@ pub async fn verify(binary: &Path) -> Result<Value> {
     ensure!(version.status.success(), "Native version command failed");
     let version = String::from_utf8(version.stdout)?.trim().to_owned();
     ensure!(
-        version == format!("job-harness {}", env!("CARGO_PKG_VERSION")),
+        version.starts_with(&format!("job-harness {} (", env!("CARGO_PKG_VERSION")))
+            && version.ends_with(')'),
         "Native version identity differs"
     );
     checks

@@ -18,7 +18,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about="A durable career workspace. Clear tools for any agent.", long_about=None)]
+#[command(version = job_harness_protocol::BUILD, about="A durable career workspace. Clear tools for any agent.", long_about=None)]
 struct Cli {
     /// Private workspace selected by the host. Overrides env and host settings.
     #[arg(long, global = true)]

@@ -1,4 +1,12 @@
 //! Thin transports. Domain rules and workspace authority remain in harness-core.
+/// The release and the commit this binary was built from, as `--version` prints them.
+pub const BUILD: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("JOB_HARNESS_COMMIT"),
+    ")"
+);
+
 #[cfg(unix)]
 pub mod acp;
 #[cfg(unix)]
