@@ -132,6 +132,7 @@ The server owns each turn.
 - If the host restarts, the turn in flight is lost; agents that support `session/load` (Hermes does) keep the conversation.
 - Permission requests from the agent appear in the chat. Unanswered ones are cancelled after 10 minutes.
 - An idle agent with no app attached stops after 30 minutes and restarts on the next message.
+- A session with nothing running for 10 minutes is closed in an agent that can reopen it, so its MCP servers and connections are freed; the next message reopens it with the same servers.
 
 Images, the session list, fast mode and model choice appear when the agent supports them. The agent uses its own tools on the server; the host does not lend it file or terminal access.
 

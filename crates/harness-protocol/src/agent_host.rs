@@ -12,6 +12,10 @@
 //!   `turn`, so a client that was away still sees how it ended and which turn it was.
 //!   A session the agent no longer has (it was restarted) is opened again first with
 //!   `session/resume` or `session/load`, without replaying its history to clients.
+//!   An agent that can close and reopen sessions has each session with nothing in
+//!   flight for [`SESSION_IDLE_CLOSE`] closed, which frees what it holds (such as its
+//!   MCP servers); the next call reopens it the same way, with the same `cwd` and
+//!   `mcpServers`.
 //! - `{"op":"notify","agent","method","params"}` sends an ACP notification, such as
 //!   `session/cancel`.
 //! - `{"op":"respond","agent","request","result"}` answers the agent's
@@ -50,6 +54,8 @@ pub const PERMISSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// An agent with no client, no request in flight and no output for this long is
 /// stopped. The next call starts it again; its sessions come back with `session/load`.
 pub const AGENT_IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
+/// An open session with no request in flight for this long is closed in its agent.
+pub const SESSION_IDLE_CLOSE: Duration = Duration::from_secs(10 * 60);
 /// Lines queued for one client before its attach streams wait (and then fall behind).
 const OUTBOX: usize = 256;
 
@@ -124,12 +130,19 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 type Sessions = Arc<Mutex<Opened>>;
 type Outbox = mpsc::Sender<Option<String>>;
 
-/// The sessions an agent process has open, and those it is opening again, whose
-/// replayed history is not logged.
+/// An open session: when it was last used and its requests in flight.
+struct Use {
+    used: Instant,
+    busy: usize,
+}
+
+/// The sessions an agent process has open, those it is opening again (whose replayed
+/// history is not logged), and the `cwd` and `mcpServers` each was opened with.
 #[derive(Default)]
 struct Opened {
-    open: HashSet<String>,
+    open: HashMap<String, Use>,
     quiet: HashSet<String>,
+    how: HashMap<String, Value>,
 }
 struct Proc {
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
@@ -142,7 +155,20 @@ struct Proc {
 }
 
 impl Proc {
-    async fn request(&self, method: &str, mut params: Value) -> Value {
+    async fn request(&self, method: &str, params: Value) -> Value {
+        let reply = self
+            .start(&mut *self.stdin.lock().await, method, params)
+            .await;
+        Self::reply(reply).await
+    }
+
+    /// Write a request while the caller holds `stdin`; its reply comes on the channel.
+    async fn start(
+        &self,
+        stdin: &mut ChildStdin,
+        method: &str,
+        mut params: Value,
+    ) -> Result<oneshot::Receiver<Value>, Value> {
         if matches!(method, "session/new" | "session/load" | "session/resume") {
             if params.get("cwd").is_none() {
                 params["cwd"] = json!(std::env::var("HOME").unwrap_or_else(|_| "/".into()));
@@ -155,9 +181,19 @@ impl Proc {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        match write_line(&self.stdin, &request).await {
-            Ok(()) => rx.await.unwrap_or_else(|_| error("The agent exited")),
-            Err(err) => error(err),
+        match write_to(stdin, &request).await {
+            Ok(()) => Ok(rx),
+            Err(err) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(error(err))
+            }
+        }
+    }
+
+    async fn reply(started: Result<oneshot::Receiver<Value>, Value>) -> Value {
+        match started {
+            Ok(rx) => rx.await.unwrap_or_else(|_| error("The agent exited")),
+            Err(err) => err,
         }
     }
 
@@ -215,7 +251,10 @@ fn error(message: impl std::fmt::Display) -> Value {
 }
 
 async fn write_line(stdin: &tokio::sync::Mutex<ChildStdin>, msg: &Value) -> std::io::Result<()> {
-    let mut stdin = stdin.lock().await;
+    write_to(&mut *stdin.lock().await, msg).await
+}
+
+async fn write_to(stdin: &mut ChildStdin, msg: &Value) -> std::io::Result<()> {
     stdin.write_all(format!("{msg}\n").as_bytes()).await?;
     stdin.flush().await
 }
@@ -417,42 +456,123 @@ impl Host {
     }
 
     /// Send `method`, first reopening its session if this process does not have it,
-    /// as after the agent was restarted or stopped while idle.
+    /// as after the agent was restarted, stopped while idle or closed the session.
+    /// Which sessions are open changes only while `stdin` is held, so a request and
+    /// the idle close of its session cannot pass each other.
     async fn send(proc: &Proc, method: &str, params: &Value) -> Value {
-        let session = params["sessionId"].as_str().map(str::to_owned);
-        let opening = matches!(method, "session/load" | "session/resume");
-        if let Some(session) = &session
-            && !opening
-            && let Some(reopen) = proc.reopen()
-            && !proc.sessions.lock().unwrap().open.contains(session)
-        {
-            // Its history comes back as updates; the clients have seen it already.
-            proc.sessions.lock().unwrap().quiet.insert(session.clone());
-            let reply = proc.request(reopen, json!({"sessionId": session})).await;
-            let mut sessions = proc.sessions.lock().unwrap();
-            sessions.quiet.remove(session);
-            if reply.get("error").is_some() {
-                return reply;
-            }
-            sessions.open.insert(session.clone());
-        }
-        let reply = proc.request(method, params.clone()).await;
-        if reply.get("error").is_none() {
-            let opened = if opening {
-                session
+        let opening = matches!(method, "session/new" | "session/load" | "session/resume");
+        let Some(session) = params["sessionId"].as_str().filter(|_| !opening) else {
+            let reply = proc.request(method, params.clone()).await;
+            let opened = if method == "session/new" {
+                &reply["result"]["sessionId"]
             } else {
-                reply["result"]["sessionId"].as_str().map(str::to_owned)
+                &params["sessionId"]
             };
-            if let Some(opened) = opened {
-                proc.sessions.lock().unwrap().open.insert(opened);
+            if let (None, Some(opened)) = (reply.get("error"), opened.as_str()) {
+                let mut how = json!({});
+                for key in ["cwd", "mcpServers"] {
+                    if let Some(value) = params.get(key) {
+                        how[key] = value.clone();
+                    }
+                }
+                let mut sessions = proc.sessions.lock().unwrap();
+                let open = Use {
+                    used: Instant::now(),
+                    busy: 0,
+                };
+                sessions.open.entry(opened.to_owned()).or_insert(open);
+                sessions.how.insert(opened.to_owned(), how);
             }
+            return reply;
+        };
+        let mut stdin = proc.stdin.lock().await;
+        let reopen = {
+            let mut sessions = proc.sessions.lock().unwrap();
+            if let Some(open) = sessions.open.get_mut(session) {
+                open.busy += 1;
+                None
+            } else if method == "session/close" {
+                return json!({"result":{}}); // already closed
+            } else if let Some(reopen) = proc.reopen() {
+                // Its history comes back as updates; the clients have seen it already.
+                sessions.quiet.insert(session.to_owned());
+                let open = Use {
+                    used: Instant::now(),
+                    busy: 1,
+                };
+                sessions.open.insert(session.to_owned(), open);
+                let mut how = sessions.how.get(session).cloned().unwrap_or(json!({}));
+                how["sessionId"] = json!(session);
+                Some((reopen, how))
+            } else {
+                None
+            }
+        };
+        let reply = match reopen {
+            Some((reopen, how)) => {
+                let started = proc.start(&mut stdin, reopen, how).await;
+                drop(stdin);
+                let reply = Proc::reply(started).await;
+                {
+                    let mut sessions = proc.sessions.lock().unwrap();
+                    sessions.quiet.remove(session);
+                    if reply.get("error").is_some() {
+                        sessions.open.remove(session);
+                        return reply;
+                    }
+                }
+                proc.request(method, params.clone()).await
+            }
+            None => {
+                let started = proc.start(&mut stdin, method, params.clone()).await;
+                drop(stdin);
+                Proc::reply(started).await
+            }
+        };
+        let mut sessions = proc.sessions.lock().unwrap();
+        if method == "session/close" && reply.get("error").is_none() {
+            sessions.open.remove(session);
+            sessions.how.remove(session);
+        } else if let Some(open) = sessions.open.get_mut(session) {
+            open.busy = open.busy.saturating_sub(1);
+            open.used = Instant::now();
         }
         reply
     }
 
-    /// Stop agents that have been idle for [`AGENT_IDLE_EXIT`].
-    async fn reap(&self) {
+    /// Close the sessions idle for `idle` in an agent that can reopen them.
+    async fn close_idle(proc: &Proc, idle: Duration) {
+        let caps = &proc.init["agentCapabilities"]["sessionCapabilities"];
+        if caps.get("close").is_none() || proc.reopen().is_none() {
+            return;
+        }
+        let mut stdin = proc.stdin.lock().await;
+        let idle: Vec<String> = {
+            let mut sessions = proc.sessions.lock().unwrap();
+            let idle: Vec<String> = sessions
+                .open
+                .iter()
+                .filter(|(_, open)| open.busy == 0 && open.used.elapsed() >= idle)
+                .map(|(session, _)| session.clone())
+                .collect();
+            sessions.open.retain(|session, _| !idle.contains(session));
+            idle
+        };
+        for session in idle {
+            // The reply needs no answer: the session is closed either way.
+            let _ = proc
+                .start(&mut stdin, "session/close", json!({"sessionId": session}))
+                .await;
+        }
+    }
+
+    /// Close sessions idle for `session_idle`; stop agents idle for [`AGENT_IDLE_EXIT`].
+    async fn reap(&self, session_idle: Duration) {
         for agent in &self.agents {
+            let proc = agent.proc.lock().await.clone();
+            if let Some(proc) = proc {
+                Self::close_idle(&proc, session_idle).await;
+            }
             let mut slot = agent.proc.lock().await;
             let idle = slot.as_ref().is_some_and(|proc| {
                 idle_for_exit(
@@ -598,6 +718,14 @@ impl Host {
 
 /// Serve `agents` on a 0600 socket at `path` until stopped.
 pub async fn run(path: &std::path::Path, agents: Vec<(String, String)>) -> anyhow::Result<()> {
+    serve(path, agents, SESSION_IDLE_CLOSE).await
+}
+
+async fn serve(
+    path: &std::path::Path,
+    agents: Vec<(String, String)>,
+    session_idle: Duration,
+) -> anyhow::Result<()> {
     let listener = crate::remote::bind_unix(path, 0o600)?;
     eprintln!(
         "job-harness {} agent host listening on unix:{}",
@@ -621,8 +749,8 @@ pub async fn run(path: &std::path::Path, agents: Vec<(String, String)>) -> anyho
     let reaper = host.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            reaper.reap().await;
+            tokio::time::sleep(session_idle.min(Duration::from_secs(60))).await;
+            reaper.reap(session_idle).await;
         }
     });
     loop {
@@ -668,6 +796,7 @@ mod tests {
         assert_eq!(REPLAY_EVENTS, 1000);
         assert_eq!(REPLAY_BYTES, 4 * 1024 * 1024);
         assert_eq!(PERMISSION_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(SESSION_IDLE_CLOSE, Duration::from_secs(600));
         assert!(!idle_for_exit(Duration::from_secs(29 * 60), 0, 0));
         assert!(idle_for_exit(AGENT_IDLE_EXIT, 0, 0));
         assert!(!idle_for_exit(AGENT_IDLE_EXIT, 1, 0));
@@ -682,7 +811,8 @@ mod tests {
         assert!(parse_agents(&["=cmd".into()]).is_err());
     }
 
-    /// A stand-in ACP agent with one session, which it forgets when restarted. A prompt
+    /// A stand-in ACP agent with one session, which it forgets when restarted or closed
+    /// (saying `closed`), and reopens only with the servers it was made with. A prompt
     /// streams five chunks, asks for permission, then streams the answer and ends the
     /// turn; the prompts `quick`, `hold` (until cancelled), `flood` and `crash` do what
     /// they say.
@@ -693,12 +823,13 @@ def chunk(t): send({"jsonrpc":"2.0","method":"session/update","params":{"session
 def end(reason): send({"jsonrpc":"2.0","id":prompt,"result":{"stopReason":reason}})
 prompt = None
 sessions = set()
+servers = []
 for line in sys.stdin:
     m = json.loads(line)
     method, params = m.get("method"), m.get("params", {})
     if method == "initialize":
         assert params["clientCapabilities"]["terminal"] is False
-        send({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}})
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True,"sessionCapabilities":{"close":{}}}}})
     elif method == "session/new":
         if params.get("mcpServers"):
             assert params["cwd"] == "/pinned"
@@ -706,11 +837,17 @@ for line in sys.stdin:
             assert server["command"] == "/trusted"
             assert server["env"][0]["name"] == "ACP_SESSION_TAG"
             chunk(server["env"][0]["value"])
+        servers = params["mcpServers"]
         sessions.add("s1")
         send({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s1"}})
     elif method == "session/load":
+        assert [s["command"] for s in params["mcpServers"]] == [s["command"] for s in servers]
         chunk("history")
         sessions.add(params["sessionId"])
+        send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif method == "session/close":
+        sessions.discard(params["sessionId"])
+        chunk("closed")
         send({"jsonrpc":"2.0","id":m["id"],"result":{}})
     elif method == "session/cancel":
         end("cancelled")
@@ -742,6 +879,13 @@ for line in sys.stdin:
 
     /// A host running the fake agent as `fake` and `agents`, and its socket.
     async fn host(dir: &std::path::Path, agents: &[(&str, &str)]) -> std::path::PathBuf {
+        host_idle(dir, agents, SESSION_IDLE_CLOSE).await
+    }
+    async fn host_idle(
+        dir: &std::path::Path,
+        agents: &[(&str, &str)],
+        session_idle: Duration,
+    ) -> std::path::PathBuf {
         let script = dir.join("agent.py");
         std::fs::write(&script, FAKE_AGENT).unwrap();
         let socket = dir.join("a.sock");
@@ -749,7 +893,7 @@ for line in sys.stdin:
         all.extend(agents.iter().map(|(a, c)| (a.to_string(), c.to_string())));
         tokio::spawn({
             let socket = socket.clone();
-            async move { run(&socket, all).await.unwrap() }
+            async move { serve(&socket, all, session_idle).await.unwrap() }
         });
         while !socket.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -931,6 +1075,55 @@ for line in sys.stdin:
             (&json!("b"), &json!("end_turn")),
             "{end}"
         );
+    }
+
+    /// Every session holds MCP servers in its agent: one a client never closes is
+    /// closed once idle, never mid-turn, and comes back with the same servers.
+    #[tokio::test]
+    async fn an_idle_session_is_closed_and_reopens_with_its_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = host_idle(dir.path(), &[], Duration::from_millis(200)).await;
+        let (mut lines, mut write) = open(&socket).await;
+        let server = json!({"command":"/trusted","env":[{"name":"ACP_SESSION_TAG","value":"t"}]});
+        send(
+            &mut write,
+            json!({"id":1,"op":"call","agent":"fake","method":"session/new",
+            "params":{"cwd":"/pinned","mcpServers":[server]}}),
+        )
+        .await;
+        assert_eq!(next(&mut lines).await["result"]["sessionId"], "s1");
+        send(
+            &mut write,
+            json!({"id":2,"op":"attach","agent":"fake","session":"s1"}),
+        )
+        .await;
+        next(&mut lines).await;
+        let text = |event: &Value| event["msg"]["params"]["update"]["content"]["text"].clone();
+        // A turn longer than the idle time keeps its session open.
+        send(&mut write, prompt(3, "hold", "a")).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let cancel = json!({"op":"notify","agent":"fake","method":"session/cancel","params":{"sessionId":"s1"}});
+        send(&mut write, cancel).await;
+        loop {
+            let event = next(&mut lines).await;
+            assert_ne!(text(&event), "closed", "closed mid-turn");
+            if event.get("end").is_some() {
+                assert_eq!(event["end"]["result"]["stopReason"], "cancelled");
+                break;
+            }
+        }
+        // Then, idle, it is closed in the agent...
+        assert_eq!(text(&next(&mut lines).await), "closed");
+        // ...and the next prompt reopens it, quietly and with the same servers.
+        send(&mut write, prompt(4, "quick", "b")).await;
+        let end = next_end(&mut lines).await;
+        assert_eq!(end["end"]["result"]["stopReason"], "end_turn", "{end}");
+        // A client's own close of a closed session needs nothing reopened.
+        let close = json!({"id":5,"op":"call","agent":"fake","method":"session/close","params":{"sessionId":"s1"}});
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(text(&next(&mut lines).await), "closed");
+        send(&mut write, close).await;
+        assert_eq!(next(&mut lines).await["result"], json!({}));
     }
 
     #[tokio::test]
