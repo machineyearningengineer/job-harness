@@ -409,6 +409,91 @@ fn compound_preparation_replays_and_begin_is_one_shot() {
     assert_eq!(again["error"]["code"], "submit_replay_blocked");
 }
 #[test]
+fn paused_run_keeps_its_reservation_and_resumes_with_the_answer() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 1);
+    let attempt = prepare(&h, &run, "prepare")["attempt_id"].clone();
+    let paused = call(
+        &h,
+        "pause_run",
+        json!({"run_id":run,"question":"Which role should the form use?","options":["Backend Engineer","Other"],"context":"Name, email and CV filled","idempotency_key":"pause"}),
+    );
+    assert_eq!(paused["waiting"]["options"][0], "Backend Engineer");
+    let begin = json!({"attempt_id":attempt,"idempotency_key":"begin"});
+    let refused = h.call("begin_submission", &begin);
+    assert_eq!(refused["error"]["code"], "invalid_state", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Which role")
+    );
+    let again = h.call("start_run", &json!({"operation":"apply","scope":{"sources":["employer"],"max_submissions":1,"dry_run":false},"user_request":"Synthetic test","idempotency_key":"rerun"}));
+    assert_eq!(again["ok"], false, "a waiting run still blocks a duplicate");
+    let boot = h.call("bootstrap", &json!({"operation":"apply"}));
+    let hint = boot["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tool"] == "resume_run")
+        .unwrap();
+    assert_eq!(hint["arguments"]["run_id"], run.as_str());
+    assert_eq!(
+        boot["data"]["health"]["unfinished_runs"][0]["waiting"]["question"],
+        "Which role should the form use?"
+    );
+    let resumed = call(
+        &h,
+        "resume_run",
+        json!({"run_id":run,"answer":"Backend Engineer","idempotency_key":"resume"}),
+    );
+    assert_eq!(resumed["decision"]["answer"], "Backend Engineer");
+    let state = h.load_state().unwrap();
+    assert!(state["runs"][&run].get("waiting").is_none());
+    assert_eq!(
+        state["runs"][&run]["decisions"][0]["question"],
+        "Which role should the form use?"
+    );
+    assert_eq!(
+        state["attempts"][attempt.as_str().unwrap()]["status"],
+        "reserved"
+    );
+    assert_eq!(
+        h.call(
+            "resume_run",
+            &json!({"run_id":run,"answer":"x","idempotency_key":"resume-2"})
+        )["ok"],
+        false
+    );
+    call(&h, "begin_submission", begin);
+}
+
+#[test]
+fn a_waiting_run_can_still_be_closed() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 1);
+    call(
+        &h,
+        "pause_run",
+        json!({"run_id":run,"question":"Keep going?","context":"Nothing filled","idempotency_key":"pause"}),
+    );
+    call(
+        &h,
+        "finish_run",
+        json!({"run_id":run,"status":"blocked","summary":"The person dropped it","evidence":[],"idempotency_key":"end"}),
+    );
+    assert_eq!(
+        h.call(
+            "resume_run",
+            &json!({"run_id":run,"answer":"yes","idempotency_key":"late"})
+        )["ok"],
+        false
+    );
+}
+
+#[test]
 fn unknown_outcome_blocks_retry_and_run_completion_forever() {
     let dir = fixture();
     let h = Engine::open(dir.path()).unwrap();

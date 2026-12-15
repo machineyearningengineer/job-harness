@@ -27,6 +27,8 @@ pub const FOCUSED_TOOLS: &[&str] = &[
     "begin_mail_archive",
     "finish_submission",
     "finish_run",
+    "pause_run",
+    "resume_run",
     "rebuild_pipeline",
 ];
 

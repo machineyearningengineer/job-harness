@@ -28,7 +28,8 @@ Call bootstrap with the operation and the host's capabilities. It returns settin
 3. `execute_batch`: start a bounded run and chain local record updates using prior-result references. Each mutation keeps its own idempotency key. Earlier commits survive a later failure.
 4. For applications, `prepare_application` freezes/reserves with one call, including the saved job ad (`vacancy_text_path`, or `vacancy_text_unavailable` with the reason) and the `job` terms read from it (salary, location, work arrangement, office days; `"unknown"` where the ad is silent), which are checked against the discovery config. Use frozen bytes; call `begin_submission` separately immediately before one external Submit, then `finish_submission` with observed evidence.
 5. For external tracking, `plan_adapter` combines stage and note into one provider-neutral action. The host changes only differences, verifies live state and records it with `record_adapter_result`.
-6. `finish_run`: save actual scope, results, exceptions and evidence. Commit completed task-owned records under the ledger's rules.
+6. `pause_run` when only the person can answer a question and nobody is there to ask: the run and its reservations wait, and `bootstrap` returns a `resume_run` step for the next session. `resume_run` records their own answer and the same run continues.
+7. `finish_run`: save actual scope, results, exceptions and evidence. Commit completed task-owned records under the ledger's rules.
 
 The default public responses contain summaries and artifact references. Full source records are explicit reads; history/results are paged. `next` provides ready-to-use suggested calls, not automatic permission. Stop on structured errors and follow recovery guidance. Do not reset state or invent a fresh key to bypass a blocked attempt.
 

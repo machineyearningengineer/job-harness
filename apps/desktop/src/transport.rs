@@ -1347,6 +1347,8 @@ fn human_tool_label(raw: &str) -> &'static str {
         "create_application" => "New role",
         "finish_submission" => "Submission",
         "finish_run" => "Run summary",
+        "pause_run" => "Waiting for you",
+        "resume_run" => "Your answer",
         "daily_update" => "Daily check",
         "save_receipt" => "Receipt saved",
         _ => "Activity",

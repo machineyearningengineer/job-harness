@@ -81,6 +81,7 @@ pub fn run(row: &Value) -> Value {
         "started_at",
         "finished_at",
         "summary",
+        "waiting",
     ] {
         if let Some(v) = row.get(key) {
             out[key] = v.clone();
