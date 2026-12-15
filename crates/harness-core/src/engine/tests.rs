@@ -2566,3 +2566,14 @@ fn untouched_workflow_fields_follow_the_toolkit_and_chosen_ones_stay() {
     );
     assert_eq!(ops["shared_reads"], defaults["shared_reads"]);
 }
+#[test]
+fn changed_workflow_defaults_keep_their_old_values() {
+    // Full copies from older setups follow the toolkit only while every replaced
+    // default is listed in resources/workflows-past.json. After changing a default,
+    // add the old value there, then update this digest.
+    assert_eq!(
+        crate::domain::digest(include_bytes!("../../../../resources/workflows.json")),
+        "42996c2f9b8c0e53ab29667947bb13ee29fef45417826fb54ff516661d720d98",
+        "add the replaced values to resources/workflows-past.json"
+    );
+}
