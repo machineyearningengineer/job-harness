@@ -312,7 +312,8 @@ impl Host {
         // The agent works on its own host: the client offers no files or terminals.
         let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
             "protocolVersion":1,
-            "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
+            "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,
+                "elicitation":{"form":{}}},
             "clientInfo":{"name":"job-harness","version":env!("CARGO_PKG_VERSION")}}});
         write_line(&stdin, &init).await?;
         let reply = tokio::time::timeout(Duration::from_secs(120), init_rx)
@@ -362,9 +363,17 @@ impl Host {
                         let _ = waiter.send(msg);
                     }
                 }
-                (Some("session/request_permission"), Some(id)) if session.is_some() => {
+                (
+                    Some(method @ ("session/request_permission" | "elicitation/create")),
+                    Some(id),
+                ) if session.is_some() => {
                     let session = session.unwrap();
-                    self.wait_for_answer(&name, &session, id.clone());
+                    let cancelled = if method == "elicitation/create" {
+                        json!({"action":"cancel"})
+                    } else {
+                        json!({"outcome":{"outcome":"cancelled"}})
+                    };
+                    self.wait_for_answer(&name, &session, id.clone(), cancelled);
                     self.log(&name, &session, json!({"msg": msg}));
                 }
                 (Some(method), Some(id)) => {
@@ -398,13 +407,19 @@ impl Host {
         }
     }
 
-    /// Hold a permission request for an answer, cancelling it after [`PERMISSION_TIMEOUT`].
-    fn wait_for_answer(self: &Arc<Self>, agent: &str, session: &str, request: Value) {
+    /// Hold a permission request or question for an answer, cancelling it after
+    /// [`PERMISSION_TIMEOUT`].
+    fn wait_for_answer(
+        self: &Arc<Self>,
+        agent: &str,
+        session: &str,
+        request: Value,
+        cancelled: Value,
+    ) {
         let host = self.clone();
         let (name, id) = (agent.to_owned(), request.clone());
         let timeout = tokio::spawn(async move {
             tokio::time::sleep(PERMISSION_TIMEOUT).await;
-            let cancelled = json!({"outcome":{"outcome":"cancelled"}});
             host.respond(&name, id, cancelled).await;
         });
         let key = (agent.to_owned(), request.to_string());
@@ -815,7 +830,7 @@ mod tests {
     /// (saying `closed`), and reopens only with the servers it was made with. A prompt
     /// streams five chunks, asks for permission, then streams the answer and ends the
     /// turn; the prompts `quick`, `hold` (until cancelled), `flood` and `crash` do what
-    /// they say.
+    /// they say, and `ask` asks a question and streams the answer.
     const FAKE_AGENT: &str = r#"
 import json, os, sys, time
 def send(m): print(json.dumps(m), flush=True)
@@ -829,6 +844,7 @@ for line in sys.stdin:
     method, params = m.get("method"), m.get("params", {})
     if method == "initialize":
         assert params["clientCapabilities"]["terminal"] is False
+        assert params["clientCapabilities"]["elicitation"] == {"form":{}}
         send({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True,"sessionCapabilities":{"close":{}}}}})
     elif method == "session/new":
         if params.get("mcpServers"):
@@ -860,6 +876,8 @@ for line in sys.stdin:
             os._exit(1)
         elif text == "quick":
             end("end_turn")
+        elif text == "ask":
+            send({"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Role?","requestedSchema":{"type":"object","properties":{"role":{"type":"string"}}}}})
         elif text == "flood":
             for i in range(3000):
                 chunk("x" * 1000)
@@ -868,6 +886,9 @@ for line in sys.stdin:
             for i in range(5):
                 chunk(f"c{i} "); time.sleep(0.1)
             send({"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[{"optionId":"ok","name":"Allow","kind":"allow_once"}]}})
+    elif m.get("id") == "q1":
+        chunk(json.dumps(m["result"], sort_keys=True))
+        end("end_turn")
     elif m.get("id") == "p1":
         chunk(m["result"]["outcome"].get("optionId","cancelled"))
         end("end_turn")
@@ -1228,6 +1249,28 @@ for line in sys.stdin:
             let ask = next(&mut rx).await;
             assert_eq!(ask["method"], "session/request_permission");
             send(&mut tx,json!({"id":ask["id"],"result":{"outcome":{"outcome":"selected","optionId":answer}}})).await;
+            assert_eq!(
+                next(&mut rx).await["params"]["update"]["content"]["text"],
+                expected
+            );
+            assert_eq!(next(&mut rx).await["result"]["stopReason"], "end_turn");
+        }
+        // A question reaches the client and only a well-formed answer returns.
+        for (answer, expected) in [
+            (
+                json!({"action":"accept","content":{"role":"Backend"}}),
+                r#"{"action": "accept", "content": {"role": "Backend"}}"#,
+            ),
+            (
+                json!({"action":"accept","content":"Backend"}),
+                r#"{"action": "cancel"}"#,
+            ),
+        ] {
+            send(&mut tx,json!({"id":8,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"text":"ask"}]}})).await;
+            let ask = next(&mut rx).await;
+            assert_eq!(ask["method"], "elicitation/create");
+            assert_eq!(ask["params"]["message"], "Role?");
+            send(&mut tx, json!({"id":ask["id"],"result":answer})).await;
             assert_eq!(
                 next(&mut rx).await["params"]["update"]["content"]["text"],
                 expected

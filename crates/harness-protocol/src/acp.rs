@@ -10,6 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 const TAG: &str = "org.job-harness/acp-session";
+/// Marks a held `elicitation/create` (a question) among the held permission requests.
+const ELICITATION: &str = "elicitation/create";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +71,20 @@ impl Bridge {
         let id = &msg["id"];
         let Some(method) = msg["method"].as_str() else {
             let (request, _, options) = self.permissions.remove(id.as_str()?)?;
+            if options == ELICITATION {
+                // A question: pass on the person's answer, or cancel it.
+                let answer = &msg["result"];
+                let result = match answer["action"].as_str() {
+                    Some("accept") if answer["content"].is_object() => {
+                        json!({"action":"accept","content":answer["content"]})
+                    }
+                    Some("decline") => json!({"action":"decline"}),
+                    _ => json!({"action":"cancel"}),
+                };
+                return Some(Send::Host(
+                    json!({"op":"respond","request":request,"result":result}),
+                ));
+            }
             let outcome = &msg["result"]["outcome"];
             let selected = &outcome["optionId"];
             let result = if outcome["outcome"] == "selected"
@@ -177,16 +193,16 @@ impl Bridge {
             if event["params"]["sessionId"] != sid {
                 return None;
             }
-            if event["method"] == "session/request_permission" {
+            let question = event["method"] == "elicitation/create";
+            if event["method"] == "session/request_permission" || question {
                 let key = Uuid::new_v4().to_string();
-                self.permissions.insert(
-                    key.clone(),
-                    (
-                        event["id"].clone(),
-                        sid.into(),
-                        event["params"]["options"].clone(),
-                    ),
-                );
+                let options = if question {
+                    json!(ELICITATION)
+                } else {
+                    event["params"]["options"].clone()
+                };
+                self.permissions
+                    .insert(key.clone(), (event["id"].clone(), sid.into(), options));
                 event["id"] = key.into();
             } else if event["method"] != "session/update" {
                 return None;
