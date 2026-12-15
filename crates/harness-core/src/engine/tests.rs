@@ -2529,3 +2529,40 @@ fn dry_run_refusal_names_the_scope_flag_that_allows_submitting() {
         "{fail}"
     );
 }
+#[test]
+fn untouched_workflow_fields_follow_the_toolkit_and_chosen_ones_stay() {
+    let dir = fixture();
+    let defaults: Value =
+        serde_json::from_slice(include_bytes!("../../../../resources/workflows.json")).unwrap();
+    let past: Value =
+        serde_json::from_slice(include_bytes!("../../../../resources/workflows-past.json"))
+            .unwrap();
+    let path = dir.path().join("config/career-workflows.json");
+    // A full copy from an older setup: one field still holds a past default.
+    let mut copy = defaults.clone();
+    copy["workflows"]["review_inbox"]["result"] = past["review_inbox.result"][0].clone();
+    copy["workflows"]["apply"]["result"] = json!("Chosen by this workspace");
+    fs::write(&path, serde_json::to_vec(&copy).unwrap()).unwrap();
+    let ops = Engine::open(dir.path()).unwrap().operations().unwrap();
+    assert_eq!(
+        ops["workflows"]["review_inbox"]["result"],
+        defaults["workflows"]["review_inbox"]["result"]
+    );
+    assert_eq!(
+        ops["workflows"]["apply"]["result"],
+        "Chosen by this workspace"
+    );
+    // An overrides-only file, as setup now writes, keeps every other default.
+    fs::write(
+        &path,
+        r#"{"schema_version":1,"workflows":{"discover":{"skill":"my-scout"}}}"#,
+    )
+    .unwrap();
+    let ops = Engine::open(dir.path()).unwrap().operations().unwrap();
+    assert_eq!(ops["workflows"]["discover"]["skill"], "my-scout");
+    assert_eq!(
+        ops["workflows"]["discover"]["result"],
+        defaults["workflows"]["discover"]["result"]
+    );
+    assert_eq!(ops["shared_reads"], defaults["shared_reads"]);
+}

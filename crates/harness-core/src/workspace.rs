@@ -514,9 +514,10 @@ pub(crate) fn populate(root: &Path) -> Result<()> {
         fs::write(root.join(relative), text)?;
     }
     crate::state::init(root)?;
+    // Overrides only: toolkit workflow defaults keep updating unless a field is set here.
     fs::write(
         root.join("config/career-workflows.json"),
-        include_str!("../../../resources/workflows.json"),
+        "{\n  \"schema_version\": 1,\n  \"workflows\": {}\n}\n",
     )?;
     fs::write(
         root.join("config/career-ledger.json"),

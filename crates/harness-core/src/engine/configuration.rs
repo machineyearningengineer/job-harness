@@ -52,20 +52,33 @@ impl Engine {
             .to_string())
     }
     pub(super) fn operations(&self) -> Result<Value> {
-        let path = self.text_path("config/career-workflows.json")?;
-        let data = if path.exists() {
-            fs::read(path)?
-        } else {
-            include_bytes!("../../../../resources/workflows.json").to_vec()
-        };
-        let mut config: Value = serde_json::from_slice(&data)?;
-        let defaults: Value =
+        // The workspace file holds only overrides. A value equal to a past toolkit default
+        // was copied by an older setup, not chosen, so the current default replaces it.
+        let mut config: Value =
             serde_json::from_slice(include_bytes!("../../../../resources/workflows.json"))?;
-        if let Some(workflows) = config["workflows"].as_object_mut() {
-            for name in ["daily_check", "daily_update"] {
-                workflows
-                    .entry(name)
-                    .or_insert_with(|| defaults["workflows"][name].clone());
+        let past: Value =
+            serde_json::from_slice(include_bytes!("../../../../resources/workflows-past.json"))?;
+        let path = self.text_path("config/career-workflows.json")?;
+        if path.exists() {
+            let saved: Value = serde_json::from_slice(&fs::read(path)?)?;
+            let chosen = |key: &str, value: &Value| {
+                !past[key].as_array().is_some_and(|old| old.contains(value))
+            };
+            for (key, value) in saved.as_object().into_iter().flatten() {
+                if key != "workflows" && chosen(key, value) {
+                    config[key] = value.clone();
+                }
+            }
+            for (name, spec) in saved["workflows"].as_object().into_iter().flatten() {
+                let Some(fields) = spec.as_object() else {
+                    config["workflows"][name] = spec.clone();
+                    continue;
+                };
+                for (field, value) in fields {
+                    if chosen(&format!("{name}.{field}"), value) {
+                        config["workflows"][name][field] = value.clone();
+                    }
+                }
             }
         }
         contracts::validate(contracts::workflow_schema(), &config)?;
