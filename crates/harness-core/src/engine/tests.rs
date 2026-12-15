@@ -455,6 +455,11 @@ fn paused_run_keeps_its_reservation_and_resumes_with_the_answer() {
         state["runs"][&run]["decisions"][0]["question"],
         "Which role should the form use?"
     );
+    let shown = call(&h, "get_run", json!({"run_id":run}));
+    assert_eq!(
+        shown["run"]["decisions"][0]["answer"], "Backend Engineer",
+        "{shown}"
+    );
     assert_eq!(
         state["attempts"][attempt.as_str().unwrap()]["status"],
         "reserved"

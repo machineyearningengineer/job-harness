@@ -65,6 +65,7 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
         Json(json!({
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
+            "build": crate::BUILD,
             "workspace": state.engine.root(),
             "name": state.engine.root().file_name().and_then(|name| name.to_str()),
             "host": state.host,
@@ -319,6 +320,9 @@ impl Client {
             Ok(response) => {
                 let status = response.status();
                 match response.json::<Value>().await {
+                    Ok(envelope) if envelope["error"]["code"] == "unknown_tool" => {
+                        self.name_stale_server(envelope).await
+                    }
                     Ok(envelope) if envelope.get("ok").is_some() => envelope,
                     _ if status.is_client_error() => rejected(status),
                     _ => unavailable(&format!(
@@ -329,6 +333,35 @@ impl Client {
             }
             Err(err) => unavailable(&format!("Cannot reach {}: {err}", self.endpoint)),
         }
+    }
+}
+
+impl Client {
+    /// The client offers the tools of its own build. When the server rejects one as
+    /// unknown and was built from another commit, say so: the server is out of date.
+    async fn name_stale_server(&self, mut envelope: Value) -> Value {
+        let server = match self.http.get("http://localhost/v1/health").send().await {
+            Ok(response) => response.json::<Value>().await.ok(),
+            Err(_) => None,
+        };
+        let server = server
+            .as_ref()
+            .and_then(|health| health["build"].as_str().or(health["version"].as_str()))
+            .unwrap_or("an unknown build");
+        if server != crate::BUILD {
+            envelope["error"]["message"] = json!(format!(
+                "{} The jh serve at {} runs {server} but this client is {}: update and restart that server.",
+                envelope["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Unknown tool."),
+                self.endpoint,
+                crate::BUILD
+            ));
+            envelope["error"]["recovery"] = json!(
+                "The tool exists in this client's catalog but not on the older server. Tell the person; do not retry until the server is updated."
+            );
+        }
+        envelope
     }
 }
 
@@ -388,6 +421,8 @@ mod tests {
         let health: Value = serde_json::from_slice(&body).unwrap();
         let name = dir.path().file_name().unwrap().to_str().unwrap();
         assert_eq!(health["name"], name);
+        assert_eq!(health["build"], crate::BUILD);
+        assert!(!crate::BUILD.ends_with("()"), "{}", crate::BUILD);
         let host = health["host"].as_str().unwrap();
         assert!(host.contains('@') && !host.ends_with('@'), "{host}");
     }
@@ -407,6 +442,34 @@ mod tests {
             with_session("mail", &json!({}), |_| None)
                 .get("session")
                 .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_server_is_named_when_it_lacks_a_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let old = Router::new()
+            .route("/v1/health", get(|| async { Json(json!({"ok":true,"version":"0.7.0","build":"0.7.0 (7b3abb8)"})) }))
+            .route("/v1/call", post(|| async {
+                (StatusCode::BAD_REQUEST, Json(json!({"schema_version":2,"ok":false,"data":null,"error":{"code":"unknown_tool","message":"Unknown harness tool","retryable":false,"recovery":"Discover tools."},"next":[]})))
+            }));
+        tokio::spawn(async move { axum::serve(listener, old).await });
+        let client = Client::new(&format!("unix:{}", socket.display())).unwrap();
+        let out = client.call("pause_run", &json!({})).await;
+        assert_eq!(out["error"]["code"], "unknown_tool", "{out}");
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("runs 0.7.0 (7b3abb8)") && message.contains(crate::BUILD),
+            "{message}"
+        );
+        assert!(
+            out["error"]["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("older server")
         );
     }
 
@@ -448,6 +511,15 @@ mod tests {
         let refused = client.call("read_record", &json!({"path":"../x.md"})).await;
         assert_eq!(refused["ok"], false);
         assert_ne!(refused["error"]["code"], "remote_unavailable");
+        // A server of the same build does not blame itself for a tool nobody has.
+        let unknown = client.call("no_such_tool", &json!({})).await;
+        assert_eq!(unknown["error"]["code"], "unknown_tool", "{unknown}");
+        assert!(
+            !unknown["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("restart")
+        );
         // A 5 MB artifact fits the body limit; a larger request is the caller's fault, not an outage.
         let five_mb = "A".repeat(6_666_664);
         let saved = client

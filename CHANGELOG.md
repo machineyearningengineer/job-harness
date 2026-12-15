@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **A run can wait for you:** `pause_run` parks an apply run on a question only you can answer, such as a required form choice. Its reservation stays, nothing can be submitted, and `bootstrap` puts the question first in the next session. `resume_run` records your answer and the same run carries on, so a question no longer costs a rerun.
+- **Builds say which commit they are:** `jh --version` and `jh serve`'s health print the commit, such as `0.7.0 (23f0e3d)`. When a `jh serve` older than its client rejects a tool, the error names both builds and says to update the server, instead of a bare `unknown_tool`. `get_run` shows a run's answered `decisions`, and `finish_run` says evidence may be `[]`.
 
 ## 0.7.0 — Simple to set up, back up and move
 

@@ -1827,6 +1827,44 @@
                         "asked_at"
                       ],
                       "additionalProperties": false
+                    },
+                    "decisions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "question": {
+                            "type": "string"
+                          },
+                          "options": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "context": {
+                            "type": "string"
+                          },
+                          "asked_at": {
+                            "type": "string"
+                          },
+                          "answer": {
+                            "type": "string"
+                          },
+                          "answered_at": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "question",
+                          "options",
+                          "context",
+                          "asked_at",
+                          "answer",
+                          "answered_at"
+                        ],
+                        "additionalProperties": false
+                      }
                     }
                   },
                   "required": [
@@ -2013,6 +2051,44 @@
                         "asked_at"
                       ],
                       "additionalProperties": false
+                    },
+                    "decisions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "question": {
+                            "type": "string"
+                          },
+                          "options": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "context": {
+                            "type": "string"
+                          },
+                          "asked_at": {
+                            "type": "string"
+                          },
+                          "answer": {
+                            "type": "string"
+                          },
+                          "answered_at": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "question",
+                          "options",
+                          "context",
+                          "asked_at",
+                          "answer",
+                          "answered_at"
+                        ],
+                        "additionalProperties": false
+                      }
                     }
                   },
                   "required": [
@@ -2408,7 +2484,7 @@
     }
   },
   "finish_run": {
-    "description": "Finish with a concise digest and evidence (workspace file paths or URLs, not notes); unresolved submissions cannot be completed.",
+    "description": "Finish with a concise digest and evidence (workspace file paths or URLs, not notes; [] when there is none); unresolved submissions cannot be completed.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5248,6 +5324,44 @@
                           "asked_at"
                         ],
                         "additionalProperties": false
+                      },
+                      "decisions": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "question": {
+                              "type": "string"
+                            },
+                            "options": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "context": {
+                              "type": "string"
+                            },
+                            "asked_at": {
+                              "type": "string"
+                            },
+                            "answer": {
+                              "type": "string"
+                            },
+                            "answered_at": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "question",
+                            "options",
+                            "context",
+                            "asked_at",
+                            "answer",
+                            "answered_at"
+                          ],
+                          "additionalProperties": false
+                        }
                       }
                     },
                     "required": [
@@ -5833,6 +5947,44 @@
                               "asked_at"
                             ],
                             "additionalProperties": false
+                          },
+                          "decisions": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "question": {
+                                  "type": "string"
+                                },
+                                "options": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "context": {
+                                  "type": "string"
+                                },
+                                "asked_at": {
+                                  "type": "string"
+                                },
+                                "answer": {
+                                  "type": "string"
+                                },
+                                "answered_at": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "question",
+                                "options",
+                                "context",
+                                "asked_at",
+                                "answer",
+                                "answered_at"
+                              ],
+                              "additionalProperties": false
+                            }
                           }
                         },
                         "required": [
