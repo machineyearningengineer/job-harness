@@ -1,5 +1,10 @@
 //! An ACP stdio client of the durable host. This process owns no agent and
-//! never retries a turn. Dropping the connection leaves work running there.
+//! never retries a turn. Dropping the connection leaves work running there, and a
+//! new process can take the session back: each event carries its host seq and each
+//! opened session the host's boot, and a `session/resume` with [`REATTACH`] meta
+//! `{tag, boot, after, seen, prompt}` attaches after `after` without calling the
+//! agent, forwards only what follows `seen`, and answers `prompt`, the request the
+//! old process left open, when that turn ends, or with an error if it never began.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::{
@@ -10,6 +15,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 const TAG: &str = "org.job-harness/acp-session";
+const SEQ: &str = "org.job-harness/acp-seq";
+const BOOT: &str = "org.job-harness/acp-boot";
+const GAP: &str = "org.job-harness/acp-gap";
+const REATTACH: &str = "org.job-harness/acp-reattach";
 /// Marks a held `elicitation/create` (a question) among the held permission requests.
 const ELICITATION: &str = "elicitation/create";
 
@@ -36,6 +45,12 @@ struct Session {
     seq: u64,
     ready: bool,
     busy: bool,
+    /// Reattached: events up to here reached the client already.
+    seen: u64,
+    /// Reattached: the host's latest seq then, which ends the replay.
+    replay: u64,
+    /// Reattached mid-turn: the client's prompt request and, once seen, its turn.
+    waiting: Option<(V, Option<V>)>,
 }
 
 #[derive(Default)]
@@ -48,6 +63,7 @@ struct Bridge {
     deferred: Vec<(String, u64, V)>,
     servers: Vec<Server>,
     cwd: Option<PathBuf>,
+    boot: String,
 }
 
 enum Send {
@@ -128,6 +144,29 @@ impl Bridge {
                 if !new && (sid.is_empty() || self.sessions.contains_key(&sid)) {
                     return Some(fail(id, -32602, "Missing or already attached session"));
                 }
+                let reattach = &params["_meta"][REATTACH];
+                if method == "session/resume" && reattach.is_object() {
+                    // The agent is not called, so nothing here launches anything: the
+                    // tag only labels this client's own events, as the old process did.
+                    let (Some(tag), Some(after)) =
+                        (reattach["tag"].as_str(), reattach["after"].as_u64())
+                    else {
+                        return Some(fail(id, -32602, "Reattach needs a tag and after"));
+                    };
+                    let prompt = &reattach["prompt"];
+                    let session = Session {
+                        tag: tag.into(),
+                        seq: after,
+                        seen: reattach["seen"].as_u64().unwrap_or(after).max(after),
+                        busy: !prompt.is_null(),
+                        waiting: (!prompt.is_null()).then(|| (prompt.clone(), None)),
+                        ..Default::default()
+                    };
+                    self.sessions.insert(sid.clone(), session);
+                    p.method = "reattach".into();
+                    p.params = json!({"boot": reattach["boot"]});
+                    return Some(self.send(p, json!({"op":"attach","session":sid,"after":after})));
+                }
                 // Only operator-pinned commands and directories exist on the agent machine.
                 p.tag = Uuid::new_v4().to_string();
                 let servers: Vec<_> = self
@@ -184,10 +223,37 @@ impl Bridge {
     fn host(&mut self, mut msg: V) -> Option<Send> {
         if let Some(sid) = msg["session"].as_str() {
             let session = self.sessions.get_mut(sid)?;
-            session.seq = msg["seq"].as_u64()?;
+            let seq = msg["seq"].as_u64()?;
+            if seq <= session.seq {
+                return None; // a second feed of the same log
+            }
+            session.seq = seq;
             if let Some(resolved) = msg.get("resolved") {
                 self.permissions
                     .retain(|_, (req, s, _)| req != resolved || s != sid);
+            }
+            if let Some((prompt, turn)) = &mut session.waiting {
+                let ended = turn
+                    .as_ref()
+                    .is_some_and(|t| *t == "*" || *t == msg["turn"]);
+                let reply = if let Some(start) = msg.get("start") {
+                    turn.get_or_insert(start.clone());
+                    None
+                } else if let (Some(end), true) = (msg.get("end"), ended) {
+                    let mut reply = end.clone();
+                    reply["jsonrpc"] = json!("2.0");
+                    reply["id"] = prompt.clone();
+                    Some(reply)
+                } else if turn.is_none() && session.ready && seq >= session.replay {
+                    Some(not_sent(prompt))
+                } else {
+                    None
+                };
+                if let Some(reply) = reply {
+                    session.waiting = None;
+                    session.busy = false;
+                    self.deferred.push((sid.into(), 0, reply));
+                }
             }
             let mut event = msg.get("msg")?.clone();
             if event["params"]["sessionId"] != sid {
@@ -195,7 +261,8 @@ impl Bridge {
             }
             let question = event["method"] == "elicitation/create";
             if event["method"] == "session/request_permission" || question {
-                let key = Uuid::new_v4().to_string();
+                // The same key for the same event, so a replayed request keeps it.
+                let key = format!("{sid}:{seq}");
                 let options = if question {
                     json!(ELICITATION)
                 } else {
@@ -207,10 +274,17 @@ impl Bridge {
             } else if event["method"] != "session/update" {
                 return None;
             }
+            if seq <= session.seen {
+                return None; // the client had it from the process before
+            }
             event["params"]["_meta"][TAG] = json!(session.tag);
+            event["params"]["_meta"][SEQ] = json!(seq);
             return Some(Send::Client(event));
         }
         let mut p = self.requests.remove(&msg["id"].as_u64()?)?;
+        if p.method == "reattach" {
+            return self.reattached(p, &msg);
+        }
         let method = p.method.as_str();
         let sid = &p.session;
         let opening = matches!(method, "session/load" | "session/resume" | "session/new");
@@ -261,6 +335,9 @@ impl Bridge {
             } else if opening {
                 let session = self.sessions.get_mut(sid)?;
                 if !p.params.is_null() {
+                    if let Some(boot) = msg["result"]["boot"].as_str() {
+                        self.boot = boot.into();
+                    }
                     if method != "session/new" {
                         session.seq = msg["result"]["latest"].as_u64()?;
                         let call =
@@ -272,6 +349,7 @@ impl Bridge {
                 }
                 session.ready = true;
                 msg["result"]["_meta"][TAG] = json!(session.tag);
+                msg["result"]["_meta"][BOOT] = json!(self.boot);
             } else if method == "session/close" {
                 self.sessions.remove(sid);
                 self.permissions.retain(|_, (_, s, _)| s != sid);
@@ -290,6 +368,50 @@ impl Bridge {
         }
         Some(Send::Client(msg))
     }
+
+    /// Answer a reattach once attached: it fails if the host restarted since the
+    /// client's boot, as its turns and events are gone; the client resumes instead.
+    fn reattached(&mut self, p: Pending, msg: &V) -> Option<Send> {
+        let sid = &p.session;
+        let attached = &msg["result"];
+        if attached["boot"].is_null() || attached["boot"] != p.params["boot"] {
+            self.sessions.remove(sid);
+            return Some(fail(
+                &p.id,
+                -32002,
+                "The desk restarted: resume the session",
+            ));
+        }
+        self.boot = attached["boot"].as_str()?.into();
+        let gap = attached["gap"] == true;
+        let session = self.sessions.get_mut(sid)?;
+        session.ready = true;
+        session.replay = attached["latest"].as_u64()?;
+        let mut result = json!({"_meta":{TAG:session.tag,BOOT:self.boot}});
+        if gap {
+            result["_meta"][GAP] = json!(true);
+        }
+        if let Some((prompt, turn)) = &mut session.waiting {
+            if gap {
+                // Its start may be among the lost events; only a running turn makes many.
+                turn.get_or_insert(json!("*"));
+            } else if turn.is_none() && session.replay <= session.seq {
+                let reply = not_sent(prompt);
+                session.waiting = None;
+                session.busy = false;
+                self.deferred.push((sid.clone(), 0, reply));
+            }
+        }
+        Some(Send::Client(
+            json!({"jsonrpc":"2.0","id":p.id,"result":result}),
+        ))
+    }
+}
+
+/// The answer to a prompt the host never received. It is not sent again.
+fn not_sent(prompt: &V) -> V {
+    json!({"jsonrpc":"2.0","id":prompt,"error":{"code":-32003,
+        "message":"The connection dropped before the desk received this message; it was not resent"}})
 }
 
 async fn write(out: &mut (impl AsyncWrite + Unpin), value: &V) -> anyhow::Result<()> {

@@ -106,8 +106,19 @@ Use `jh acp --agent NAME` as the client's stdio command. For a remote host use
 `ssh -T -o ForwardAgent=no user@server 'exec ~/.local/bin/jh acp --agent NAME'`.
 Choose any name registered above. Only the chosen agent starts. Sign in on
 the server first. The client can list, load and resume sessions when the
-agent supports those methods. Reconnect with the same session ID after a
-disconnect. Never replay a prompt to find out if it finished.
+agent supports those methods. Never replay a prompt to find out if it finished.
+
+A client that keeps its chat across a dropped connection can take a running
+turn back without restarting it. Each event carries its host seq in
+`_meta["org.job-harness/acp-seq"]` and each opened session the host's run in
+`_meta["org.job-harness/acp-boot"]`. After reconnecting, send `session/resume`
+with `_meta["org.job-harness/acp-reattach"] = {"tag","boot","after","seen","prompt"}`:
+the session's tag and boot, the last seq seen before the open prompt was sent,
+the last seq seen at all, and that prompt's request ID (or null). The agent is not
+called. The client gets the events after `seen` and then the prompt's answer when
+its turn ends, or error -32003 if the prompt never reached the host. A question
+still open gets the same ID again. Error -32002 means the host restarted: resume
+the session normally. `_meta["org.job-harness/acp-gap"]` means some events were lost.
 
 The host ignores client launch paths and MCP commands. Pin a working directory
 with `--cwd /absolute/path`. To add session-specific tools, pass

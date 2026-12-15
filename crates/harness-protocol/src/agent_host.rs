@@ -7,9 +7,10 @@
 //!   `{"result":{"agents":[{"name","init"|"error"}]}}`; `init` is the agent's own
 //!   `initialize` result, so the app can see what it supports.
 //! - `{"id":2,"op":"call","agent","method","params","turn"}` sends one ACP request and
-//!   answers with its `result` or `error`. A `session/prompt` also ends its turn in the
-//!   session's event log, even when it failed, as `{"end","turn"}` with the call's
-//!   `turn`, so a client that was away still sees how it ended and which turn it was.
+//!   answers with its `result` or `error`. A `session/prompt` also logs `{"start","turn"}`
+//!   in the session's event log as it begins, and ends it, even when it failed, as
+//!   `{"end","turn"}` with the call's `turn`, so a client that was away sees whether
+//!   its prompt arrived, how it ended and which turn it was.
 //!   A session the agent no longer has (it was restarted) is opened again first with
 //!   `session/resume` or `session/load`, without replaying its history to clients.
 //!   An agent that can close and reopen sessions has each session with nothing in
@@ -22,7 +23,7 @@
 //!   `session/request_permission` (the first answer wins).
 //! - `{"id":3,"op":"attach","agent","session","after":N}` answers
 //!   `{"result":{"gap","latest","boot"}}` and then streams
-//!   `{"agent","session","seq", "msg"|"end"|"resolved"}` for every event after `N`:
+//!   `{"agent","session","seq", "msg"|"start"|"end"|"resolved"}` for every event after `N`:
 //!   first from a bounded replay buffer, then live. Leave `after` out to start from now.
 //!   `gap` means some events after `N` are gone: reload the session with
 //!   `session/load`. `boot` names this run of the host; when it changes, the host
@@ -446,7 +447,7 @@ impl Host {
         }
     }
 
-    /// Send one request; a `session/prompt` logs its end, whatever happened.
+    /// Send one request; a `session/prompt` logs its start and its end, whatever happened.
     async fn call(
         self: &Arc<Self>,
         agent: &str,
@@ -454,6 +455,12 @@ impl Host {
         params: Value,
         turn: Value,
     ) -> Value {
+        // A client that reconnects learns from this whether its prompt arrived.
+        if method == "session/prompt"
+            && let Some(session) = params["sessionId"].as_str()
+        {
+            self.log(agent, session, json!({"start": turn}));
+        }
         let reply = match self.proc(agent).await {
             Ok(proc) => Self::send(&proc, method, &params).await,
             Err(err) => error(err),
@@ -1001,7 +1008,10 @@ for line in sys.stdin:
         assert_eq!(next(&mut lines).await["result"]["latest"], 0);
         send(&mut write, json!({"id":4,"op":"call","agent":"fake","method":"session/prompt","params":{"sessionId":"s1","prompt":[]}})).await;
         let first = next(&mut lines).await;
-        assert_eq!(first["seq"], 1);
+        assert_eq!(
+            (&first["seq"], first.get("start").is_some()),
+            (&json!(1), true)
+        );
         // The client goes away mid-reply; the turn goes on without it.
         drop((lines, write));
         tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1024,7 +1034,7 @@ for line in sys.stdin:
                 request = event["msg"]["id"].clone();
             }
         }
-        assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6, 7]);
         let answer = json!({"outcome":{"outcome":"selected","optionId":"ok"}});
         send(
             &mut write,
@@ -1034,14 +1044,14 @@ for line in sys.stdin:
         let resolved = next(&mut lines).await;
         assert_eq!(
             (resolved["seq"].as_u64(), &resolved["resolved"]),
-            (Some(7), &json!("p1"))
+            (Some(8), &json!("p1"))
         );
         let chunk = next(&mut lines).await;
         assert_eq!(chunk["msg"]["params"]["update"]["content"]["text"], "ok");
         let end = next(&mut lines).await;
         assert_eq!(
             (end["seq"].as_u64(), &end["end"]["result"]["stopReason"]),
-            (Some(9), &json!("end_turn"))
+            (Some(10), &json!("end_turn"))
         );
     }
 
@@ -1067,9 +1077,17 @@ for line in sys.stdin:
         .await;
         assert_eq!(next(&mut lines).await["result"]["gap"], false);
         send(&mut write, json!({"id":2,"op":"call","agent":"broken","method":"session/prompt","turn":"t1","params":{"sessionId":"s1","prompt":[]}})).await;
-        let (a, b) = (next(&mut lines).await, next(&mut lines).await);
-        let end = if a.get("end").is_some() { a } else { b };
-        assert_eq!(end["turn"], "t1");
+        let got = [
+            next(&mut lines).await,
+            next(&mut lines).await,
+            next(&mut lines).await,
+        ];
+        let start = got.iter().find(|e| e.get("start").is_some()).unwrap();
+        let end = got.iter().find(|e| e.get("end").is_some()).unwrap();
+        assert_eq!(
+            (&start["start"], &end["turn"]),
+            (&json!("t1"), &json!("t1"))
+        );
         assert!(end["end"]["error"]["message"].is_string(), "{end}");
         // An agent the host does not run has no log to attach to.
         send(
@@ -1203,6 +1221,103 @@ for line in sys.stdin:
         )
         .await;
         assert_eq!(next(&mut lines).await["result"]["gap"], true);
+    }
+
+    /// A client whose connection drops mid-turn hands the turn to a new `jh acp`: it
+    /// gets the rest once and the end as the answer to its prompt, and the agent sees
+    /// no resume and no second prompt. A prompt that never began is answered, not sent.
+    #[tokio::test]
+    async fn a_new_acp_process_takes_over_a_turn_its_client_left_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = host(dir.path(), &[]).await;
+        let connect = || {
+            let (local, remote) = UnixStream::pair().unwrap();
+            let (rx, tx) = remote.into_split();
+            let path = path.clone();
+            tokio::spawn(async move {
+                crate::acp::proxy(&path, "fake", None, None, rx, tx)
+                    .await
+                    .unwrap()
+            });
+            let (rx, tx) = local.into_split();
+            (BufReader::new(rx).lines(), tx)
+        };
+        let (tag, seq) = ("org.job-harness/acp-session", "org.job-harness/acp-seq");
+        let text = |e: &Value| e["params"]["update"]["content"]["text"].clone();
+        let init = json!({"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":1}});
+        let (mut rx, mut tx) = connect();
+        send(&mut tx, init.clone()).await;
+        next(&mut rx).await;
+        send(&mut tx, json!({"id":2,"method":"session/new","params":{}})).await;
+        let meta = next(&mut rx).await["result"]["_meta"].clone();
+        let (mark, boot) = (&meta[tag], &meta["org.job-harness/acp-boot"]);
+        assert!(boot.is_string());
+        send(
+            &mut tx,
+            json!({"id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}),
+        )
+        .await;
+        let mut seen = 0;
+        for want in ["c0 ", "c1 "] {
+            let event = next(&mut rx).await;
+            assert_eq!(text(&event), want);
+            seen = event["params"]["_meta"][seq].as_u64().unwrap();
+        }
+        drop((tx, rx));
+
+        let reattach = |prompt: u64, boot: &Value, after: u64, seen: u64| {
+            let meta = json!({"tag":mark,"boot":boot,"after":after,"seen":seen,"prompt":prompt});
+            json!({"id":prompt + 1,"method":"session/resume",
+                "params":{"sessionId":"s1","_meta":{"org.job-harness/acp-reattach":meta}}})
+        };
+        let (mut rx, mut tx) = connect();
+        send(&mut tx, init.clone()).await;
+        next(&mut rx).await;
+        send(&mut tx, reattach(3, boot, 0, seen)).await;
+        let resumed = next(&mut rx).await;
+        assert_eq!(
+            (&resumed["id"], &resumed["result"]["_meta"][tag]),
+            (&json!(4), mark)
+        );
+        let mut texts = Vec::new();
+        let ask = loop {
+            let event = next(&mut rx).await;
+            if event["method"] == "session/request_permission" {
+                break event;
+            }
+            assert_eq!(&event["params"]["_meta"][tag], mark);
+            texts.push(text(&event));
+        };
+        assert_eq!(texts, ["c2 ", "c3 ", "c4 "]);
+        send(
+            &mut tx,
+            json!({"id":ask["id"],"result":{"outcome":{"outcome":"selected","optionId":"ok"}}}),
+        )
+        .await;
+        let ok = next(&mut rx).await;
+        assert_eq!(text(&ok), "ok");
+        let end = next(&mut rx).await;
+        assert_eq!(
+            (&end["id"], &end["result"]["stopReason"]),
+            (&json!(3), &json!("end_turn"))
+        );
+        let last = ok["params"]["_meta"][seq].as_u64().unwrap();
+        drop((tx, rx));
+
+        let (mut rx, mut tx) = connect();
+        send(&mut tx, init).await;
+        next(&mut rx).await;
+        // After a host restart there is nothing to take over.
+        send(&mut tx, reattach(7, &json!("before"), last, last)).await;
+        assert_eq!(next(&mut rx).await["error"]["code"], -32002);
+        // The turn that ended is not this prompt's: this one never reached the host.
+        send(&mut tx, reattach(9, boot, last, last)).await;
+        assert_eq!(next(&mut rx).await["id"], 10);
+        let lost = next(&mut rx).await;
+        assert_eq!(
+            (&lost["id"], &lost["error"]["code"]),
+            (&json!(9), &json!(-32003))
+        );
     }
 
     #[tokio::test]
