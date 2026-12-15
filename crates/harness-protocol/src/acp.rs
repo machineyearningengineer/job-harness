@@ -350,6 +350,7 @@ impl Bridge {
                 session.ready = true;
                 msg["result"]["_meta"][TAG] = json!(session.tag);
                 msg["result"]["_meta"][BOOT] = json!(self.boot);
+                msg["result"]["_meta"][SEQ] = json!(session.seq);
             } else if method == "session/close" {
                 self.sessions.remove(sid);
                 self.permissions.retain(|_, (_, s, _)| s != sid);
@@ -369,8 +370,9 @@ impl Bridge {
         Some(Send::Client(msg))
     }
 
-    /// Answer a reattach once attached: it fails if the host restarted since the
-    /// client's boot, as its turns and events are gone; the client resumes instead.
+    /// Answer a reattach once its replay is through, so the questions it holds are
+    /// known before any answer: it fails if the host restarted since the client's
+    /// boot, as its turns and events are gone; the client resumes instead.
     fn reattached(&mut self, p: Pending, msg: &V) -> Option<Send> {
         let sid = &p.session;
         let attached = &msg["result"];
@@ -387,10 +389,12 @@ impl Bridge {
         let session = self.sessions.get_mut(sid)?;
         session.ready = true;
         session.replay = attached["latest"].as_u64()?;
-        let mut result = json!({"_meta":{TAG:session.tag,BOOT:self.boot}});
+        let mut result = json!({"_meta":{TAG:session.tag,BOOT:self.boot,SEQ:session.replay}});
         if gap {
             result["_meta"][GAP] = json!(true);
         }
+        let reply = json!({"jsonrpc":"2.0","id":p.id,"result":result});
+        self.deferred.push((sid.clone(), session.replay, reply));
         if let Some((prompt, turn)) = &mut session.waiting {
             if gap {
                 // Its start may be among the lost events; only a running turn makes many.
@@ -402,9 +406,7 @@ impl Bridge {
                 self.deferred.push((sid.clone(), 0, reply));
             }
         }
-        Some(Send::Client(
-            json!({"jsonrpc":"2.0","id":p.id,"result":result}),
-        ))
+        None
     }
 }
 

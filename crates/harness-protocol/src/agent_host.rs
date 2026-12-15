@@ -1274,20 +1274,19 @@ for line in sys.stdin:
         send(&mut tx, init.clone()).await;
         next(&mut rx).await;
         send(&mut tx, reattach(3, boot, 0, seen)).await;
-        let resumed = next(&mut rx).await;
-        assert_eq!(
-            (&resumed["id"], &resumed["result"]["_meta"][tag]),
-            (&json!(4), mark)
-        );
-        let mut texts = Vec::new();
+        let (mut texts, mut resumed) = (Vec::new(), Value::Null);
         let ask = loop {
             let event = next(&mut rx).await;
-            if event["method"] == "session/request_permission" {
+            if event["id"] == 4 {
+                resumed = event; // after the replay, so it may follow some of the rest
+            } else if event["method"] == "session/request_permission" {
                 break event;
+            } else {
+                assert_eq!(&event["params"]["_meta"][tag], mark);
+                texts.push(text(&event));
             }
-            assert_eq!(&event["params"]["_meta"][tag], mark);
-            texts.push(text(&event));
         };
+        assert_eq!(&resumed["result"]["_meta"][tag], mark);
         assert_eq!(texts, ["c2 ", "c3 ", "c4 "]);
         send(
             &mut tx,
