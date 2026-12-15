@@ -496,6 +496,8 @@ impl Engine {
             "get_run" => self.get_run(args, state),
             "list_events" => self.events(args, state),
             "finish_run" => self.finish_run(args, state),
+            "pause_run" => self.pause_run(args, state),
+            "resume_run" => self.resume_run(args, state),
             "record_event" | "update_application" => self.record_event(tool, args, state, changes),
             "create_application" => self.create_application(args, state, changes),
             "save_receipt" => {

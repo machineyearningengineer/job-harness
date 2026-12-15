@@ -208,6 +208,15 @@ impl Engine {
         if data["health"]["pipeline_stale"] == true {
             steps.push(json!({"tool":"rebuild_pipeline","arguments":{"idempotency_key":format!("repair:{}",domain::digest(&domain::encoded(&json!(pipeline::build(&self.root)?.records))?))},"reason":"Regenerate stale local views."}));
         }
+        for (id, run) in state["runs"].as_object().unwrap() {
+            if let (true, Some(question)) = (
+                run["status"] == "running",
+                run["waiting"]["question"].as_str(),
+            ) {
+                steps.push(json!({"tool":"resume_run","arguments":{"run_id":id},"reason":format!("This run waits for the person: {question} Ask them now; pass their own answer as answer. If they drop it, finish_run instead.")}));
+            }
+        }
+        steps.truncate(2);
         if args.get("operation").is_some() {
             steps.push(json!({"tool":"read_record","arguments":{"path":data["plan"]["skill"]},"reason":"Read the focused workflow."}));
             if args["operation"] == "apply" {

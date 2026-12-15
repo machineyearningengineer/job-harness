@@ -1800,6 +1800,33 @@
                     },
                     "summary": {
                       "type": "string"
+                    },
+                    "waiting": {
+                      "type": "object",
+                      "properties": {
+                        "question": {
+                          "type": "string"
+                        },
+                        "options": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "context": {
+                          "type": "string"
+                        },
+                        "asked_at": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "question",
+                        "options",
+                        "context",
+                        "asked_at"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -1959,6 +1986,33 @@
                     },
                     "summary": {
                       "type": "string"
+                    },
+                    "waiting": {
+                      "type": "object",
+                      "properties": {
+                        "question": {
+                          "type": "string"
+                        },
+                        "options": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "context": {
+                          "type": "string"
+                        },
+                        "asked_at": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "question",
+                        "options",
+                        "context",
+                        "asked_at"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -2447,6 +2501,347 @@
                 "status",
                 "summary",
                 "evidence"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                },
+                "recovery": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable",
+                "recovery"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "object"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool",
+              "arguments",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 5
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "data",
+        "error",
+        "next"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "pause_run": {
+    "description": "Park an unfinished run on a question only the person can answer (e.g. a required form choice the sources don't settle). Reservations stay; nothing can begin until resume_run. bootstrap shows the question in every later session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          },
+          "maxItems": 10
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        }
+      },
+      "required": [
+        "run_id",
+        "question",
+        "context",
+        "idempotency_key"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "enum": [
+            2
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "run_id": {
+                  "type": "string"
+                },
+                "waiting": {
+                  "type": "object",
+                  "properties": {
+                    "question": {
+                      "type": "string"
+                    },
+                    "options": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "context": {
+                      "type": "string"
+                    },
+                    "asked_at": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "question",
+                    "options",
+                    "context",
+                    "asked_at"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "run_id",
+                "waiting"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                },
+                "recovery": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable",
+                "recovery"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "object"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool",
+              "arguments",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 5
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "data",
+        "error",
+        "next"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "resume_run": {
+    "description": "Record the person's own answer to a paused run's question and continue the same run. Never answer it yourself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "answer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        }
+      },
+      "required": [
+        "run_id",
+        "answer",
+        "idempotency_key"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "enum": [
+            2
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "run_id": {
+                  "type": "string"
+                },
+                "decision": {
+                  "type": "object",
+                  "properties": {
+                    "question": {
+                      "type": "string"
+                    },
+                    "options": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "context": {
+                      "type": "string"
+                    },
+                    "asked_at": {
+                      "type": "string"
+                    },
+                    "answer": {
+                      "type": "string"
+                    },
+                    "answered_at": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "question",
+                    "options",
+                    "context",
+                    "asked_at",
+                    "answer",
+                    "answered_at"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "run_id",
+                "decision"
               ],
               "additionalProperties": false
             },
@@ -4826,6 +5221,33 @@
                       },
                       "summary": {
                         "type": "string"
+                      },
+                      "waiting": {
+                        "type": "object",
+                        "properties": {
+                          "question": {
+                            "type": "string"
+                          },
+                          "options": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "context": {
+                            "type": "string"
+                          },
+                          "asked_at": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "question",
+                          "options",
+                          "context",
+                          "asked_at"
+                        ],
+                        "additionalProperties": false
                       }
                     },
                     "required": [
@@ -5384,6 +5806,33 @@
                           },
                           "summary": {
                             "type": "string"
+                          },
+                          "waiting": {
+                            "type": "object",
+                            "properties": {
+                              "question": {
+                                "type": "string"
+                              },
+                              "options": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "context": {
+                                "type": "string"
+                              },
+                              "asked_at": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "question",
+                              "options",
+                              "context",
+                              "asked_at"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [

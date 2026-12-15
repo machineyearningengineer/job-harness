@@ -29,7 +29,20 @@ fn comparable_scope(scope: &Value) -> Value {
 }
 
 impl Engine {
+    /// An unfinished run that is free to act: not waiting on the person.
     pub(super) fn active_run(&self, state: &Value, id: &str) -> Result<Value> {
+        let run = self.open_run(state, id)?;
+        if let Some(question) = run["waiting"]["question"].as_str() {
+            return Err(Error::new(
+                "invalid_state",
+                format!(
+                    "Run {id} waits for the person's decision: {question} Ask them, then call resume_run with their answer."
+                ),
+            ));
+        }
+        Ok(run)
+    }
+    fn open_run(&self, state: &Value, id: &str) -> Result<Value> {
         let run = state["runs"]
             .get(id)
             .ok_or_else(|| Error::new("invalid_state", "Unknown run"))?;
@@ -113,9 +126,47 @@ impl Engine {
             json!({"events":rows.iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total_matches":rows.len()}),
         )
     }
-    pub(super) fn finish_run(&self, args: &Value, state: &mut Value) -> Result<Value> {
+    /// Park a run on a question for the person. Its reservations stay; nothing can begin until resume_run.
+    pub(super) fn pause_run(&self, args: &Value, state: &mut Value) -> Result<Value> {
         let id = s(args, "run_id")?;
         self.active_run(state, id)?;
+        if state["attempts"].as_object().unwrap().values().any(|a| {
+            a["run_id"] == id
+                && SubmissionState::parse(&a["status"])
+                    .is_ok_and(|status| status.unresolved() && status != SubmissionState::Reserved)
+        }) {
+            return Err(Error::new(
+                "invalid_state",
+                "A submission in this run has begun; record its outcome with finish_submission before pausing",
+            ));
+        }
+        let waiting = json!({"question":s(args, "question")?,"options":args.get("options").cloned().unwrap_or(json!([])),"context":s(args, "context")?,"asked_at":domain::now()});
+        state["runs"][id]["waiting"] = waiting.clone();
+        Ok(json!({"run_id":id,"waiting":waiting}))
+    }
+    pub(super) fn resume_run(&self, args: &Value, state: &mut Value) -> Result<Value> {
+        let id = s(args, "run_id")?;
+        let mut decision = self.open_run(state, id)?["waiting"].clone();
+        if decision.is_null() {
+            return Err(Error::new(
+                "invalid_state",
+                "Run is not waiting for a decision",
+            ));
+        }
+        decision["answer"] = json!(s(args, "answer")?);
+        decision["answered_at"] = json!(domain::now());
+        let run = state["runs"][id].as_object_mut().unwrap();
+        run.remove("waiting");
+        run.entry("decisions")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| Error::new("invalid_state", "Run decisions must be a list"))?
+            .push(decision.clone());
+        Ok(json!({"run_id":id,"decision":decision}))
+    }
+    pub(super) fn finish_run(&self, args: &Value, state: &mut Value) -> Result<Value> {
+        let id = s(args, "run_id")?;
+        self.open_run(state, id)?;
         self.evidence(&args["evidence"])?;
         let active = state["attempts"].as_object().unwrap().values().any(|a| {
             a["run_id"] == id
