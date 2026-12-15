@@ -1,0 +1,8 @@
+{
+  "review_inbox.result": [
+    "Read full relevant mail, reconcile outcomes, save evidence and checkpoint; show reply queue with email links."
+  ],
+  "tidy_inbox.result": [
+    "Archive individually resolved receipts/rejections with before/after labels; preserve unanswered requests."
+  ]
+}
