@@ -5,7 +5,7 @@
 ## Connect once
 
 1. [Install Relay](https://github.com/machineyearningengineer/browser-relay/blob/main/docs/INSTALL.md) on the browser host and on any viewing computer. Put it on PATH. Use a separate host account per candidate.
-2. Run `jh browser serve` on the browser host. Keep it running. On Linux, `jh service install-browser` does that as a user service. For uploads, add `--uploads /dedicated/approved` and put only reviewed files there.
+2. Run `jh browser serve` on the browser host. Keep it running. On Linux, `jh service install-browser` does that as a user service. It uploads only from `~/.local/share/job-harness/approved-uploads` (or `--uploads DIR`). When `jh mcp` runs on the same host, `prepare_application` copies each packet's frozen CV there and returns it as `upload_file`; put nothing else there by hand.
 3. On the same host, run `jh connect mcp --servers`. Copy `data.mcpServers` to your agent. It includes the ledger and, when the local jobs socket is available, `jh browser mcp`. Restart the agent after configuration changes. Check `browser_status` before inspecting.
 4. Use **Browser** in the desktop app for the default jobs session, or run `jh browser view`. A remote desktop connection forwards the viewer over SSH.
 

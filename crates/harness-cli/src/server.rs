@@ -349,9 +349,14 @@ pub fn service(
                         "browser-relay is not on PATH. Install Browser Relay first: https://github.com/machineyearningengineer/browser-relay/blob/main/docs/INSTALL.md",
                     )
                 })?;
-            let uploads = match uploads {
+            let uploads = match uploads.or_else(crate::host::uploads_dir) {
                 Some(dir) => {
                     std::fs::create_dir_all(&dir)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+                    }
                     Some(dir.canonicalize()?)
                 }
                 None => None,
