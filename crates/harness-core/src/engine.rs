@@ -485,6 +485,7 @@ impl Engine {
             "context_pack" => self.context_pack(args),
             "workflow_check" => crate::workflow::check(&self.root, args),
             "preview_packet" => self.preview_packet(args, state),
+            "screen_vacancies" => self.screen_vacancies(args, state),
             "check_duplicate" => self.duplicate(
                 state,
                 s(args, "company")?,

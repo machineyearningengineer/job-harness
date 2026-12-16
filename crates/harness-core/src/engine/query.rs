@@ -268,3 +268,77 @@ impl Engine {
         )
     }
 }
+
+impl Engine {
+    /// One read snapshot for the whole source page. Keep the original ad and
+    /// terms at the caller and return only IDs, review flags and exclusions.
+    pub(super) fn screen_vacancies(&self, args: &Value, state: &Value) -> Result<Value> {
+        let settings = self.settings()?;
+        let records = self.duplicate_records()?;
+        let mut ids = BTreeSet::new();
+        let mut urls = BTreeMap::new();
+        let mut postings = BTreeMap::new();
+        let mut shortlist = vec![];
+        let mut excluded = vec![];
+        let mut counts = BTreeMap::from([
+            ("filtered", 0),
+            ("duplicate", 0),
+            ("blocked", 0),
+            ("existing", 0),
+            ("shortlisted", 0),
+        ]);
+        for listing in args["listings"].as_array().unwrap() {
+            let id = s(listing, "id")?;
+            if !ids.insert(id) {
+                return Err(Error::validation("Each listing needs a distinct id"));
+            }
+            let company = s(listing, "company")?;
+            let url = domain::normal_url(s(listing, "vacancy_url")?)?;
+            let posting = listing["posting_id"].as_str();
+            let identity = posting.map(|p| (domain::company_key(company), domain::casefold(p)));
+            let mut skip = |reason: &'static str, detail: String| {
+                *counts.entry(reason).or_default() += 1;
+                excluded.push(json!({"id":id,"reason":reason,"detail":detail}));
+            };
+            let terms = match submission::check_filters(&settings, listing)
+                .and_then(|_| submission::check_job_terms(&settings, listing.get("job")))
+            {
+                Ok(terms) => terms,
+                Err(err) if err.code == "excluded_by_filters" => {
+                    skip("filtered", err.message);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let duplicate = Self::match_duplicates(&records, state, company, &url, posting, None)?;
+            if duplicate["blocked"] == true {
+                skip(
+                    "blocked",
+                    "A record or attempt blocks this vacancy. Check its outcome.".into(),
+                );
+                continue;
+            }
+            if !duplicate["exact_matches"].as_array().unwrap().is_empty() {
+                skip(
+                    "existing",
+                    "Inspect the existing record before any update.".into(),
+                );
+                continue;
+            }
+            if let Some(first) = urls
+                .get(&url)
+                .or_else(|| identity.as_ref().and_then(|k| postings.get(k)))
+            {
+                skip("duplicate", format!("Already shortlisted as {first}"));
+                continue;
+            }
+            urls.insert(url, id);
+            if let Some(k) = identity {
+                postings.insert(k, id);
+            }
+            shortlist.push(json!({"id":id,"unchecked":terms["unchecked"],"company_matches":duplicate["company_matches"].as_array().unwrap().len()}));
+        }
+        counts.insert("shortlisted", shortlist.len());
+        Ok(json!({"shortlist":shortlist,"excluded":excluded,"counts":counts}))
+    }
+}

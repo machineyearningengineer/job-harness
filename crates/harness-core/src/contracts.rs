@@ -221,6 +221,7 @@ pub fn is_read_only(name: &str) -> Option<bool> {
         | "read_record"
         | "find_application"
         | "get_approved_answer"
+        | "screen_vacancies"
         | "check_duplicate"
         | "get_run"
         | "list_events"

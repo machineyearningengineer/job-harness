@@ -16565,5 +16565,373 @@
       ],
       "additionalProperties": false
     }
+  },
+  "screen_vacancies": {
+    "description": "Screen up to 100 structured listings against discovery filters, duplicate records and attempts in one snapshot. Returns IDs and unknowns, never approval or a submission permit.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "listings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "company": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "vacancy_url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "posting_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "job": {
+                "type": "object",
+                "description": "Terms read from the saved job ad. Every field is required; use \"unknown\" where the ad does not say. Checked against config discovery.min_base_salary, allowed_locations, allowed_work_arrangements and max_office_days_per_week.",
+                "properties": {
+                  "salary": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "unknown"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "min": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "max": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "currency": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16
+                          },
+                          "period": {
+                            "type": "string",
+                            "enum": [
+                              "year",
+                              "month",
+                              "day",
+                              "hour"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "min",
+                          "currency",
+                          "period"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "min": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "max": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "currency": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16
+                          },
+                          "period": {
+                            "type": "string",
+                            "enum": [
+                              "year",
+                              "month",
+                              "day",
+                              "hour"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "max",
+                          "currency",
+                          "period"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ],
+                    "description": "At least one of min or max with currency and period, or \"unknown\" when the ad states no figure."
+                  },
+                  "location": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "description": "Where the role is based, as the ad says, or \"unknown\"."
+                  },
+                  "work_arrangement": {
+                    "type": "string",
+                    "enum": [
+                      "remote",
+                      "hybrid",
+                      "onsite",
+                      "unknown"
+                    ]
+                  },
+                  "office_days_per_week": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "unknown"
+                        ]
+                      },
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 7
+                      }
+                    ],
+                    "description": "0 for fully remote, 5 for onsite unless the ad says otherwise."
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "id",
+              "company",
+              "vacancy_url",
+              "job"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 100
+        }
+      },
+      "required": [
+        "listings"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "enum": [
+            2
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "shortlist": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "unchecked": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        },
+                        "minItems": 0,
+                        "maxItems": 4
+                      },
+                      "company_matches": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "unchecked",
+                      "company_matches"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 0,
+                  "maxItems": 100
+                },
+                "excluded": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "reason": {
+                        "type": "string",
+                        "enum": [
+                          "filtered",
+                          "duplicate",
+                          "blocked",
+                          "existing"
+                        ]
+                      },
+                      "detail": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "reason",
+                      "detail"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 0,
+                  "maxItems": 100
+                },
+                "counts": {
+                  "type": "object",
+                  "properties": {
+                    "shortlisted": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "filtered": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "duplicate": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "blocked": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "existing": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "shortlisted",
+                    "filtered",
+                    "duplicate",
+                    "blocked",
+                    "existing"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "shortlist",
+                "excluded",
+                "counts"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                },
+                "recovery": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable",
+                "recovery"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "object"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool",
+              "arguments",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 5
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "data",
+        "error",
+        "next"
+      ],
+      "additionalProperties": false
+    }
   }
 }

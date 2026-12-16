@@ -81,7 +81,7 @@ fn check_daily_submission_budget(
 
 /// Candidate filters decidable from the vacancy identity alone. Salary,
 /// location and office days come from the ad, in `check_job_terms`.
-fn check_filters(settings: &Value, packet: &Value) -> Result<()> {
+pub(super) fn check_filters(settings: &Value, packet: &Value) -> Result<()> {
     let discovery = &settings["discovery"];
     let texts = |key: &str| -> Vec<String> {
         discovery[key]
@@ -156,7 +156,7 @@ const JOB_FIELDS: [&str; 4] = [
 /// frozen ad. Each must be set; "unknown" is an explicit value that passes and
 /// is listed in `unchecked`. A known value outside the candidate's config is
 /// refused. Returns the terms to store in the packet.
-fn check_job_terms(settings: &Value, job: Option<&Value>) -> Result<Value> {
+pub(super) fn check_job_terms(settings: &Value, job: Option<&Value>) -> Result<Value> {
     let missing: Vec<&str> = JOB_FIELDS
         .into_iter()
         .filter(|field| job.and_then(|job| job.get(*field)).is_none())

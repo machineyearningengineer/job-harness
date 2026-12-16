@@ -2686,3 +2686,58 @@ fn event_pages_filter_before_paging_and_advance_across_new_commits() {
         "stale_cursor"
     );
 }
+
+#[test]
+fn screening_applies_packet_filters_and_keeps_uncertainty_visible() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    write_settings(
+        &h,
+        json!({"discovery":{"avoid_list":["Avoid"],"min_base_salary":50000,"currency":"GBP","allowed_locations":["London"],"allowed_work_arrangements":["remote"],"max_office_days_per_week":1,"exclude_ats":["workday"]}}),
+    );
+    let listing = |id: &str| json!({"id":id,"company":"Other","vacancy_url":format!("https://example.invalid/{id}"),"posting_id":id,"job":{"salary":"unknown","location":"London","work_arrangement":"remote","office_days_per_week":0}});
+    let mut rows: Vec<_> = [
+        "ok", "alias", "same", "low", "avoid", "saved", "office", "city", "ats", "another",
+        "hourly",
+    ]
+    .into_iter()
+    .map(listing)
+    .collect();
+    rows[1]["vacancy_url"] = json!("https://example.invalid/ok?utm_source=board");
+    rows[2]["posting_id"] = json!("OK");
+    rows[3]["job"]["salary"] = json!({"max":40000,"currency":"GBP","period":"year"});
+    rows[4]["company"] = json!("Avoid Ltd");
+    rows[5]["vacancy_url"] = json!("https://jobs.example.com/acme/123");
+    rows[6]["job"]["office_days_per_week"] = json!(3);
+    rows[7]["job"]["location"] = json!("Londonderry");
+    rows[8]["vacancy_url"] = json!("https://jobs.workday.example.invalid/123");
+    rows[9]["company"] = json!("Acme");
+    rows[10]["job"]["salary"] = json!({"max":40,"currency":"GBP","period":"hour"});
+    let result = call(&h, "screen_vacancies", json!({"listings":rows}));
+    assert_eq!(
+        result["counts"],
+        json!({"shortlisted":3,"existing":1,"duplicate":2,"filtered":5,"blocked":0}),
+        "{result}"
+    );
+    assert_eq!(result["shortlist"][0]["unchecked"], json!(["salary"]));
+    assert_eq!(result["shortlist"][1]["company_matches"], 1);
+    assert_eq!(result["shortlist"][2]["unchecked"], json!(["salary"]));
+    assert!(
+        h.load_state().unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let invalid = json!({"listings":[listing("one"),listing("one")]});
+    assert_eq!(
+        h.call("screen_vacancies", &invalid)["error"]["code"],
+        "invalid_arguments"
+    );
+    write_settings(&h, json!({"permissions":{"auto_apply_portal":true}}));
+    let run = start(&h, 1);
+    prepare(&h, &run, "prep");
+    assert_eq!(
+        call(&h, "screen_vacancies", json!({"listings":[rows[9]]}))["counts"]["blocked"],
+        1
+    );
+}
