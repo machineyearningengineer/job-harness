@@ -153,6 +153,24 @@ impl Engine {
                 "Invalid outcome; use rejected, withdrawn, expired, filled, accepted, or other",
             ));
         }
+        // Set aside for later; null clears both. The URL is where to pick it up.
+        if merged.get("blocked").is_some_and(Value::is_null) {
+            let map = merged.as_object_mut().unwrap();
+            map.remove("blocked");
+            map.remove("blocked_url");
+        }
+        match (merged.get("blocked"), merged.get("blocked_url")) {
+            (None, None) => {}
+            (Some(blocked), Some(url)) if blocked == "captcha" && url.is_string() => {
+                domain::normal_url(url.as_str().unwrap())?;
+            }
+            _ => {
+                return Err(Error::new(
+                    "invalid_arguments",
+                    "Set blocked to \"captcha\" with the page's blocked_url, or blocked to null to clear it",
+                ));
+            }
+        }
         if let Some(start) = merged.get("scheduled_start").and_then(Value::as_str)
             && (merged["schedule_state"] != "booked"
                 || domain::iso_datetime(start).map_or(true, |(_, zone)| zone.is_none()))
@@ -258,6 +276,33 @@ impl Engine {
             }
         }
         Ok(result)
+    }
+    /// A CAPTCHA sets the role aside: free its unstarted reservation so the run moves on
+    /// to the next role. A begun submission keeps its unknown outcome, reconciled first.
+    pub(super) fn set_aside(&self, args: &Value, state: &mut Value) -> Result<Vec<Value>> {
+        if args["tracking"]["blocked"] != "captcha" {
+            return Ok(vec![]);
+        }
+        let record = s(args, "record")?;
+        let attempts = state["attempts"].as_object_mut().unwrap();
+        for attempt in attempts.values().filter(|a| a["record"] == record) {
+            if SubmissionState::parse(&attempt["status"])? == SubmissionState::Submitting {
+                return Err(Error::new(
+                    "invalid_state",
+                    "Submit already began for this role. Call finish_submission with outcome outcome_unknown first; it is reconciled before any retry",
+                ));
+            }
+        }
+        let mut released = vec![];
+        for attempt in attempts.values_mut().filter(|a| a["record"] == record) {
+            if SubmissionState::parse(&attempt["status"])? == SubmissionState::Reserved {
+                attempt["status"] = json!(SubmissionState::Cancelled);
+                attempt["summary"] = json!("Set aside: CAPTCHA");
+                attempt["resolved_at"] = json!(domain::now());
+                released.push(attempt["id"].clone());
+            }
+        }
+        Ok(released)
     }
     pub(super) fn create_application(
         &self,

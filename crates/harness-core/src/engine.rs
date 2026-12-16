@@ -510,7 +510,14 @@ impl Engine {
             "checkpoint_run" => self.checkpoint_run(args, state),
             "pause_run" => self.pause_run(args, state),
             "resume_run" => self.resume_run(args, state),
-            "record_event" | "update_application" => self.record_event(tool, args, state, changes),
+            "record_event" | "update_application" => {
+                let mut result = self.record_event(tool, args, state, changes)?;
+                let released = self.set_aside(args, state)?;
+                if !released.is_empty() {
+                    result["released_reservations"] = json!(released);
+                }
+                Ok(result)
+            }
             "create_application" => self.create_application(args, state, changes),
             "save_receipt" => {
                 self.active_run(state, s(args, "run_id")?)?;

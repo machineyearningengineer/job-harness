@@ -853,3 +853,146 @@ fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
     );
     assert!(summaries.iter().any(|s| s.starts_with("done: gmail.send")));
 }
+
+/// #72: a CAPTCHA never parks a run. The verification handoff is refused before Relay,
+/// the role is set aside with its URL, and the next role applies with no human input.
+#[cfg(unix)]
+#[test]
+fn captcha_is_set_aside_and_the_run_applies_to_the_next_role() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    assert_eq!(output(run(&root, &["init"]))["ok"], true);
+    let supplied = temp.path().join("cv.pdf");
+    std::fs::write(
+        &supplied,
+        include_bytes!("../../../examples/cv/example.pdf"),
+    )
+    .unwrap();
+    let imported = output(run(
+        &root,
+        &["source", "import", "--input", supplied.to_str().unwrap()],
+    ));
+    let cv = imported["data"]["path"].as_str().unwrap().to_owned();
+    let config_path = root.join("config/career-ledger.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["primary_cv"] = json!(cv);
+    config["permissions"]["auto_apply_portal"] = json!(true);
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(root.join("applications/answers.json"), "{\"fixture\":true}").unwrap();
+    let run_id = call(
+        &root,
+        "start_run",
+        json!({"operation":"apply","scope":{"sources":["employer"],"max_submissions":1,"dry_run":false},"user_request":"Synthetic batch; no external submission","idempotency_key":"batch"}),
+    )["data"]["run_id"]
+        .clone();
+    let prepare = |name: &str| {
+        let record = format!("applications/{name}-engineer-1.md");
+        let url = format!("https://jobs.example.invalid/{name}/1");
+        let created = call(
+            &root,
+            "create_application",
+            json!({"run_id":run_id,"record":record,"company":name,"role":"Engineer","vacancy_url":url,"source":"employer","posting_id":"1","fit_reason":"Fictional fixture","evidence":[url],"idempotency_key":format!("{name}-create")}),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        let prepared = call(
+            &root,
+            "prepare_application",
+            json!({"run_id":run_id,"record":record,"company":name,"vacancy_url":url,"source":"employer","posting_id":"1","cv_path":cv,"answers_path":"applications/answers.json","vacancy_text_unavailable":"Synthetic fixture","job":{"salary":"unknown","location":"London, UK","work_arrangement":"remote","office_days_per_week":0},"channel":"portal","idempotency_key":format!("{name}-prepare")}),
+        );
+        (record, prepared)
+    };
+    let (first, prepared) = prepare("alpha");
+    assert_eq!(prepared["ok"], true, "{prepared}");
+
+    // The agent asks to wait on a CAPTCHA. A stand-in Relay echoes whatever reaches it.
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let relay = bin.join("browser-relay");
+    std::fs::write(
+        &relay,
+        "#!/bin/sh\nwhile read -r line; do printf '{\"id\":\"relay\",\"got\":%s}\\n' \"$line\"; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_job-harness"))
+        .args(["--root", root.to_str().unwrap(), "browser", "mcp"])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"browser_handoff","arguments":{"epoch":"e","purpose":"verification","wait":true}}})).unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_status","arguments":{}}})).unwrap();
+    drop(stdin);
+    let lines: Vec<Value> = std::io::BufReader::new(mcp.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    assert!(mcp.wait().unwrap().success());
+    let refused = lines.iter().find(|l| l["id"] == 1).unwrap();
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(
+        lines.iter().all(|l| l["got"]["id"] != 1),
+        "Relay never sees it"
+    );
+    assert!(
+        lines.iter().any(|l| l["got"]["id"] == 2),
+        "other calls pass"
+    );
+
+    // Set aside as told: the reservation is freed and the role queued with its URL.
+    let blocked = "https://jobs.example.invalid/alpha/1/apply?step=verify";
+    let aside = call(
+        &root,
+        "update_application",
+        json!({"run_id":run_id,"record":first,"tracking":{"blocked":"captcha","blocked_url":blocked,"next_action":"Clear the CAPTCHA, then reconcile and apply"},"summary":"CAPTCHA on submit page; set aside","evidence":[blocked],"idempotency_key":"alpha-aside"}),
+    );
+    assert_eq!(aside["ok"], true, "{aside}");
+    assert_eq!(
+        aside["data"]["released_reservations"],
+        json!([prepared["data"]["attempt_id"]])
+    );
+    let queue = call(&root, "review_queue", json!({}));
+    let item = queue["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "captcha_blocked")
+        .cloned()
+        .unwrap_or_else(|| panic!("{queue}"));
+    assert_eq!(item["blocked_url"], blocked);
+    assert_eq!(item["record_path"], first);
+    assert_eq!(queue["data"]["counts"]["captcha_blocked"], 1);
+
+    // The next role applies under the same one-submission cap, with no human step.
+    let (_, next) = prepare("beta");
+    assert_eq!(next["ok"], true, "{next}");
+    let begun = call(
+        &root,
+        "begin_submission",
+        json!({"attempt_id":next["data"]["attempt_id"],"idempotency_key":"beta-begin"}),
+    );
+    assert_eq!(begun["data"]["ready_for_single_submit"], true, "{begun}");
+
+    // A CAPTCHA after Submit keeps the outcome unknown until it is reconciled.
+    let early = call(
+        &root,
+        "update_application",
+        json!({"run_id":run_id,"record":"applications/beta-engineer-1.md","tracking":{"blocked":"captcha","blocked_url":blocked},"summary":"CAPTCHA after submit","evidence":[blocked],"idempotency_key":"beta-aside"}),
+    );
+    assert_eq!(early["error"]["code"], "invalid_state", "{early}");
+    let pipeline = std::fs::read_to_string(root.join("applications/pipeline.md")).unwrap();
+    assert!(pipeline.contains("## Do later: CAPTCHA") && pipeline.contains(blocked));
+    let cleared = call(
+        &root,
+        "update_application",
+        json!({"run_id":run_id,"record":first,"tracking":{"blocked":null},"summary":"CAPTCHA cleared","evidence":[blocked],"idempotency_key":"alpha-clear"}),
+    );
+    assert!(
+        cleared["data"]["tracking"].get("blocked_url").is_none(),
+        "{cleared}"
+    );
+}

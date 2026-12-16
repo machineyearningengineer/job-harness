@@ -168,6 +168,9 @@ impl Browser {
             }
         }
         let mut cmd = self.command()?;
+        if self.action == Action::Mcp {
+            return mcp(cmd);
+        }
         if self.action == Action::Watch {
             let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
             let mut input = child.stdin.take().unwrap();
@@ -202,6 +205,73 @@ impl Browser {
         }
     }
 }
+const SET_ASIDE: &str = "Not handed off. A run never solves or waits on a CAPTCHA or other verification: a pause would hold this browser from every later role. Set the role aside: if begin_submission ran for it, call finish_submission with outcome outcome_unknown first. Then call update_application with tracking {\"blocked\":\"captcha\",\"blocked_url\":\"<this page's URL>\",\"next_action\":\"Clear the CAPTCHA, then reconcile and apply\"}, which frees its reservation and queues it for later. Then go on to the next role in this browser.";
+
+/// Owen's policy, on every agent's only route to the browser: a verification handoff
+/// never reaches Relay, so nothing pauses or parks. Everything else passes unchanged.
+fn set_aside(line: &[u8]) -> Option<Value> {
+    let msg: Value = serde_json::from_slice(line).ok()?;
+    (msg["method"] == "tools/call"
+        && msg["params"]["name"] == "browser_handoff"
+        && msg["params"]["arguments"]["purpose"] == "verification")
+        .then(|| json!({"jsonrpc":"2.0","id":msg["id"],"result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":SET_ASIDE}]}}))
+}
+
+fn mcp(mut cmd: Command) -> anyhow::Result<()> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            HarnessError::new(
+                "missing_resource",
+                format!("Could not launch browser-relay ({err}). Install Browser Relay on PATH."),
+            )
+        })?;
+    let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
+    let relay = BufReader::new(child.stdout.take().unwrap());
+    let to_agent = out.clone();
+    let pump = std::thread::spawn(move || relay_lines(relay, &to_agent));
+    let mut to_relay = child.stdin.take().unwrap();
+    let result = filter(std::io::stdin().lock(), &mut to_relay, &out);
+    drop(to_relay);
+    let status = child.wait()?;
+    let _ = pump.join();
+    result?;
+    std::process::exit(status.code().unwrap_or(1))
+}
+
+fn relay_lines(mut from: impl BufRead, to: &std::sync::Mutex<impl Write>) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    while from.read_until(b'\n', &mut line)? > 0 {
+        let mut to = to.lock().unwrap();
+        to.write_all(&line)?;
+        to.flush()?;
+        line.clear();
+    }
+    Ok(())
+}
+
+fn filter(
+    mut from: impl BufRead,
+    relay: &mut impl Write,
+    agent: &std::sync::Mutex<impl Write>,
+) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    while from.read_until(b'\n', &mut line)? > 0 {
+        if let Some(reply) = set_aside(&line) {
+            let mut agent = agent.lock().unwrap();
+            writeln!(agent, "{reply}")?;
+            agent.flush()?;
+        } else {
+            relay.write_all(&line)?;
+            relay.flush()?;
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
 // Start the subscription before taking the status snapshot. This also catches
 // sessions already paused when a laptop connects or wakes up.
 fn watch(
@@ -350,6 +420,44 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn verification_handoff_is_set_aside_and_never_reaches_relay() {
+        let call = |args: Value| {
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_handoff","arguments":args,"_meta":{"org.job-harness/acp-session":"t"}}}).to_string()
+        };
+        let lines = [
+            call(json!({"epoch":"e","purpose":"verification","wait":true})),
+            call(json!({"epoch":"e","purpose":"verification"})),
+            call(json!({"epoch":"e","purpose":"authentication","wait":true})),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"browser_click","arguments":{"purpose":"verification"}}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let mut relay = Vec::new();
+        let agent = std::sync::Mutex::new(Vec::new());
+        filter(lines.as_bytes(), &mut relay, &agent).unwrap();
+        let replies: Vec<Value> = String::from_utf8(agent.into_inner().unwrap())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert!(
+            replies
+                .iter()
+                .all(|r| r["id"] == 7 && r["result"]["isError"] == true)
+        );
+        assert!(
+            replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"blocked\":\"captcha\"")
+        );
+        let passed = String::from_utf8(relay).unwrap();
+        assert_eq!(passed.lines().count(), 2);
+        assert!(passed.contains("authentication") && passed.contains("browser_click"));
+        assert!(passed.contains("org.job-harness/acp-session"));
     }
     #[test]
     fn notify_once_per_pause_without_page_data() {

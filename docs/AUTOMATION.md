@@ -25,5 +25,5 @@ Settings → Delegation sets the permission flags in `config/career-ledger.json`
 
 - Choosing or changing interview times
 - Interviews, negotiating and accepting offers
-- CAPTCHAs, MFA and login walls. In a live session the agent hands you the tab; unattended, it stops and records `outcome_unknown` and never retries blindly.
+- CAPTCHAs, MFA and login walls. For MFA or a login wall in a live session, the agent hands you the tab. A CAPTCHA is never handed off or waited on. The role is set aside as `blocked: captcha` in the do-later queue, and the run moves on. A CAPTCHA after Submit leaves the outcome `outcome_unknown`, and it is never retried blindly.
 - Passing one-time credentials (see [SECRETS.md](SECRETS.md))
