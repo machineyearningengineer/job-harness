@@ -117,6 +117,18 @@ impl Engine {
             }
             items.push(item);
         }
+        // The do-later queue: roles set aside on a CAPTCHA, never retried by an agent alone.
+        counts["captcha_blocked"] = json!(0);
+        for (path, record) in records.iter().filter(|(_, r)| r["blocked"] == "captcha") {
+            counts["captcha_blocked"] = json!(counts["captcha_blocked"].as_u64().unwrap() + 1);
+            let mut item = json!({"kind":"captcha_blocked","urgency":"background","urgency_reason":"Set aside on a CAPTCHA","record_path":path,"blocked_url":record["blocked_url"],"next_action":"Clear the CAPTCHA in a trusted browser, then reconcile and apply","reason":"An agent never solves or waits on a CAPTCHA; the run moved on."});
+            for key in ["title", "company", "stage", "checked"] {
+                if let Some(value) = record.get(key) {
+                    item[key] = value.clone();
+                }
+            }
+            items.push(item);
+        }
         let mut next_upcoming_interview: Option<(i64, Value)> = None;
         let mut quiet_applied_count: u64 = 0;
 

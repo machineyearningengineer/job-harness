@@ -48,4 +48,6 @@ pub const TRACKING_KEYS: &[&str] = &[
     "posting_id",
     "vacancy_url",
     "source",
+    "blocked",
+    "blocked_url",
 ];

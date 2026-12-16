@@ -327,6 +327,21 @@ fn render(records: &[Value]) -> String {
             brief
         ));
     }
+    let later: Vec<_> = records
+        .iter()
+        .filter(|r| text(r, "blocked") == "captcha")
+        .collect();
+    if !later.is_empty() {
+        lines.extend(["".into(), "## Do later: CAPTCHA".into(), "".into()]);
+        for r in later {
+            lines.push(format!(
+                "- [{}]({}) — [continue here]({})",
+                text(r, "title"),
+                text(r, "record"),
+                text(r, "blocked_url")
+            ));
+        }
+    }
     for stage in STAGES {
         let subset = records
             .iter()
