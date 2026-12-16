@@ -668,7 +668,8 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             let agents = job_harness_protocol::agent_host::parse_agents(&agents)?;
             let socket = agent_socket(socket)?;
             job_harness_protocol::agent_host::run(&socket, agents).await?;
-            return Ok(None);
+            // A new build was installed: the service manager starts it.
+            std::process::exit(job_harness_protocol::agent_host::SWITCH_EXIT);
         }
         #[cfg(not(unix))]
         Command::AgentHost { .. } => anyhow::bail!("jh agent-host needs Unix sockets"),

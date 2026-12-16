@@ -5,6 +5,9 @@
 //! `{tag, boot, after, seen, prompt}` attaches after `after` without calling the
 //! agent, forwards only what follows `seen`, and answers `prompt`, the request the
 //! old process left open, when that turn ends, or with an error if it never began.
+//! When the host goes away, as it does to start a new build, this process waits up to
+//! [`RECONNECT`] for it, answers what it had in flight as lost, and attaches its
+//! sessions again: the host reopens each one when next used.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::{
@@ -21,6 +24,8 @@ const GAP: &str = "org.job-harness/acp-gap";
 const REATTACH: &str = "org.job-harness/acp-reattach";
 /// Marks a held `elicitation/create` (a question) among the held permission requests.
 const ELICITATION: &str = "elicitation/create";
+/// How long to wait for the host's socket, at start and after it went away.
+pub const RECONNECT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -282,6 +287,10 @@ impl Bridge {
             return Some(Send::Client(event));
         }
         let mut p = self.requests.remove(&msg["id"].as_u64()?)?;
+        if p.method == "rejoin" {
+            self.boot = msg["result"]["boot"].as_str()?.into();
+            return None;
+        }
         if p.method == "reattach" {
             return self.reattached(p, &msg);
         }
@@ -370,6 +379,48 @@ impl Bridge {
         Some(Send::Client(msg))
     }
 
+    /// The host went away and another listens now: what was in flight is lost, its
+    /// sessions' events start again from 1, and each attached session is attached anew.
+    fn rejoin(&mut self) -> Vec<Send> {
+        let lost = |id: &V| {
+            fail(
+                id,
+                -32000,
+                "The desk restarted before answering; check the chat before sending it again",
+            )
+        };
+        let mut sends: Vec<Send> = self
+            .requests
+            .drain()
+            .filter(|(_, p)| p.method != "rejoin")
+            .map(|(_, p)| lost(&p.id))
+            .collect();
+        sends.extend(
+            self.deferred
+                .drain(..)
+                .map(|(_, _, reply)| Send::Client(reply)),
+        );
+        self.permissions.clear();
+        self.sessions.retain(|_, session| session.ready);
+        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        for sid in ids {
+            let session = self.sessions.get_mut(&sid).expect("listed");
+            if let Some((prompt, _)) = session.waiting.take() {
+                sends.push(lost(&prompt));
+            }
+            (session.seq, session.seen, session.replay, session.busy) = (0, 0, 0, false);
+            let p = Pending {
+                id: V::Null,
+                method: "rejoin".into(),
+                session: sid.clone(),
+                tag: String::new(),
+                params: V::Null,
+            };
+            sends.push(self.send(p, json!({"op":"attach","session":sid,"after":0})));
+        }
+        sends
+    }
+
     /// Answer a reattach once its replay is through, so the questions it holds are
     /// known before any answer: it fails if the host restarted since the client's
     /// boot, as its turns and events are gone; the client resumes instead.
@@ -422,6 +473,25 @@ async fn write(out: &mut (impl AsyncWrite + Unpin), value: &V) -> anyhow::Result
     Ok(())
 }
 
+type Events = tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>;
+
+/// Connect to the host, waiting up to [`RECONNECT`] for its socket to listen.
+async fn connect(socket: &Path) -> anyhow::Result<(Events, tokio::net::unix::OwnedWriteHalf)> {
+    let start = std::time::Instant::now();
+    loop {
+        match tokio::net::UnixStream::connect(socket).await {
+            Ok(stream) => {
+                let (read, write) = stream.into_split();
+                return Ok((BufReader::new(read).lines(), write));
+            }
+            Err(err) if start.elapsed() >= RECONNECT => {
+                anyhow::bail!("No agent host at {}: {err}", socket.display())
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    }
+}
+
 /// Proxy an ACP client to the named agent without trusting client-supplied launch data.
 pub async fn serve(
     socket: &Path,
@@ -459,31 +529,34 @@ pub(crate) async fn proxy(
         cwd.is_none_or(Path::is_absolute) && bridge.servers.iter().all(|s| s.command.is_absolute()),
         "Use absolute host paths"
     );
-    let stream = tokio::net::UnixStream::connect(socket).await?;
-    let (read, mut host) = stream.into_split();
-    let mut events = BufReader::new(read).lines();
+    let (mut events, mut host) = connect(socket).await?;
     let mut input = BufReader::new(input).lines();
     loop {
-        let action = tokio::select! {
+        let sends = tokio::select! {
             line=input.next_line()=> {
                 let Some(line)=line? else {return Ok(());};
-                match serde_json::from_str(&line) {
+                Vec::from_iter(match serde_json::from_str(&line) {
                     Ok(v)=>bridge.client(v),
                     Err(_)=>Some(fail(&V::Null,-32700,"Invalid JSON")),
+                })
+            }
+            line=events.next_line()=> match line {
+                Ok(Some(line)) => Vec::from_iter(bridge.host(serde_json::from_str(&line)?)),
+                _ => {
+                    (events, host) = connect(socket).await?;
+                    bridge.rejoin()
                 }
             }
-            line=events.next_line()=> {
-                let Some(line)=line? else {anyhow::bail!("Agent host disconnected")};
-                bridge.host(serde_json::from_str(&line)?)
-            }
         };
-        match action {
-            Some(Send::Client(v)) => write(&mut output, &v).await?,
-            Some(Send::Host(mut v)) => {
-                v["agent"] = json!(agent);
-                write(&mut host, &v).await?;
+        for send in sends {
+            match send {
+                Send::Client(v) => write(&mut output, &v).await?,
+                Send::Host(mut v) => {
+                    v["agent"] = json!(agent);
+                    // A host that went away is noticed on the read side, which rejoins.
+                    let _ = write(&mut host, &v).await;
+                }
             }
-            None => {}
         }
         while let Some(i) = bridge
             .deferred
