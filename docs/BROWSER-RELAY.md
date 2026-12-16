@@ -34,6 +34,12 @@ After explicit handback, inspect again and compare the form to the prepared pack
 
 ## Passkeys
 
-For a new workflow requiring local credentials, run `jh browser serve --passkeys` on the machine with Chrome and your provider. With a remote agent, use `jh browser duplex --passkeys --ssh user@host` instead and give the agent the printed temporary MCP connection. Approve in the actual Chrome window and hand back explicitly.
+For a new workflow requiring local credentials, run `jh browser serve --passkeys` on the machine with Chrome and your provider. With a remote agent, use `jh browser duplex --browser mac-chrome --passkeys --ssh user@host` instead. Approve in the actual Chrome window and hand back explicitly.
+
+## Browser identities
+
+A browser that sites already trust can serve the agents of another host. On the Mac, `jh browser serve --browser mac-chrome --passkeys` runs dedicated installed Chrome with its own profile, and `jh browser duplex --browser mac-chrome --ssh user@host` publishes it on the agent host under that name. Run them as two services so a dropped tunnel never closes the browser. Its cookies, passkeys and profile stay on the Mac: only the agent socket and the name cross. `browser-relay list` on the agent host lists it, and `browser_status` reports `identity: mac-chrome`.
+
+On the agent host, `jh browser pin --browser mac-chrome` pins it; `jh browser pin` unpins. Each agent reads the pin once, when its browser starts, so a run keeps the browser it started with. `jh browser mcp --browser NAME` selects one for a single agent. A pinned browser that is not reachable is an error, never a fallback to the jobs session. Serve, status and remote commands ignore the pin.
 
 An existing remote tab stays on its host. Use a site's own device flow or [participating-site approval](https://github.com/machineyearningengineer/browser-relay/blob/main/docs/HANDOFF.md#dedicated-approval-client). Universal passkey redirection is unavailable.
