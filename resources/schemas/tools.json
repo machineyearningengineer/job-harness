@@ -1865,6 +1865,35 @@
                         ],
                         "additionalProperties": false
                       }
+                    },
+                    "progress": {
+                      "type": "object",
+                      "properties": {
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        },
+                        "completed_count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "remaining_count": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "revision",
+                        "updated_at",
+                        "completed_count",
+                        "remaining_count"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -1954,7 +1983,7 @@
     }
   },
   "get_run": {
-    "description": "Read compact run and paged submission attempts for recovery; use list_events(run_id) for history.",
+    "description": "Read a run, its saved work list, current recovery state and paged attempts. Reconcile begun or uncertain actions before continuing.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2089,6 +2118,35 @@
                         ],
                         "additionalProperties": false
                       }
+                    },
+                    "progress": {
+                      "type": "object",
+                      "properties": {
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        },
+                        "completed_count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "remaining_count": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "revision",
+                        "updated_at",
+                        "completed_count",
+                        "remaining_count"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -2199,6 +2257,82 @@
                     "additionalProperties": true
                   },
                   "maxItems": 100
+                },
+                "checkpoint": {
+                  "type": "object",
+                  "properties": {
+                    "completed": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      },
+                      "minItems": 0,
+                      "maxItems": 500
+                    },
+                    "remaining": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      },
+                      "minItems": 0,
+                      "maxItems": 500
+                    },
+                    "cursors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "source": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 256
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2048
+                          }
+                        },
+                        "required": [
+                          "source",
+                          "cursor"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "minItems": 0,
+                      "maxItems": 20
+                    },
+                    "evidence": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 2048
+                      },
+                      "minItems": 0,
+                      "maxItems": 20
+                    }
+                  },
+                  "required": [
+                    "completed",
+                    "remaining",
+                    "cursors",
+                    "evidence"
+                  ],
+                  "additionalProperties": false
+                },
+                "resume_state": {
+                  "type": "string",
+                  "enum": [
+                    "reconcile",
+                    "waiting",
+                    "continue",
+                    "finished"
+                  ]
                 }
               },
               "required": [
@@ -5362,6 +5496,35 @@
                           ],
                           "additionalProperties": false
                         }
+                      },
+                      "progress": {
+                        "type": "object",
+                        "properties": {
+                          "revision": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "updated_at": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 256
+                          },
+                          "completed_count": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "remaining_count": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        },
+                        "required": [
+                          "revision",
+                          "updated_at",
+                          "completed_count",
+                          "remaining_count"
+                        ],
+                        "additionalProperties": false
                       }
                     },
                     "required": [
@@ -5985,6 +6148,35 @@
                               ],
                               "additionalProperties": false
                             }
+                          },
+                          "progress": {
+                            "type": "object",
+                            "properties": {
+                              "revision": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "updated_at": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 256
+                              },
+                              "completed_count": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "remaining_count": {
+                                "type": "integer",
+                                "minimum": 0
+                              }
+                            },
+                            "required": [
+                              "revision",
+                              "updated_at",
+                              "completed_count",
+                              "remaining_count"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [
@@ -16064,6 +16256,236 @@
                 "path",
                 "sha256",
                 "content_base64"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                },
+                "recovery": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable",
+                "recovery"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "object"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool",
+              "arguments",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 5
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "data",
+        "error",
+        "next"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "checkpoint_run": {
+    "description": "Save a complete, bounded work list and non-secret source cursors. Use expected_revision 0 initially, then get_run progress.revision. Never grants authority.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "expected_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checkpoint": {
+          "type": "object",
+          "properties": {
+            "completed": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "minItems": 0,
+              "maxItems": 500
+            },
+            "remaining": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "minItems": 0,
+              "maxItems": 500
+            },
+            "cursors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "cursor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  }
+                },
+                "required": [
+                  "source",
+                  "cursor"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 0,
+              "maxItems": 20
+            },
+            "evidence": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "minItems": 0,
+              "maxItems": 20
+            }
+          },
+          "required": [
+            "completed",
+            "remaining",
+            "cursors",
+            "evidence"
+          ],
+          "additionalProperties": false
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        }
+      },
+      "required": [
+        "run_id",
+        "expected_revision",
+        "checkpoint",
+        "idempotency_key"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "enum": [
+            2
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "run_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 20000
+                },
+                "progress": {
+                  "type": "object",
+                  "properties": {
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "updated_at": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "completed_count": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "remaining_count": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "revision",
+                    "updated_at",
+                    "completed_count",
+                    "remaining_count"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "run_id",
+                "progress"
               ],
               "additionalProperties": false
             },

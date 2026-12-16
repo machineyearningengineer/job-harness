@@ -232,7 +232,14 @@ impl Engine {
         steps.truncate(2);
         if args.get("operation").is_some() {
             steps.push(json!({"tool":"read_record","arguments":{"path":data["plan"]["skill"]},"reason":"Read the focused workflow."}));
-            if args["operation"] == "apply" {
+            if let Some((id, _)) = state["runs"].as_object().unwrap().iter().find(|(_, run)| {
+                run["status"] == "running"
+                    && run["operation"] == args["operation"]
+                    && run.get("checkpoint").is_some()
+                    && args.get("scope").is_none_or(|scope| scope == &run["scope"])
+            }) {
+                steps.push(json!({"tool":"get_run","arguments":{"run_id":id},"reason":"Inspect saved work, current scope and unresolved actions. Continue only under a matching request."}));
+            } else if args["operation"] == "apply" {
                 let mut active = state["runs"]
                     .as_object()
                     .unwrap()

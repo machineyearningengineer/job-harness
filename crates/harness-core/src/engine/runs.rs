@@ -90,6 +90,45 @@ impl Engine {
         state["runs"][&id] = run.clone();
         Ok(json!({"run_id":id,"run":run}))
     }
+    pub(super) fn checkpoint_run(&self, args: &Value, state: &mut Value) -> Result<Value> {
+        let id = s(args, "run_id")?;
+        let run = self.active_run(state, id)?;
+        let revision = run["progress"]["revision"].as_u64().unwrap_or(0);
+        if args["expected_revision"] != revision {
+            return Err(Error::new(
+                "stale_checkpoint",
+                "Work changed. Read get_run and merge progress before saving.",
+            ));
+        }
+        let checkpoint = &args["checkpoint"];
+        let mut ids = BTreeSet::new();
+        for field in ["completed", "remaining"] {
+            for item in checkpoint[field].as_array().unwrap() {
+                if !ids.insert(item.as_str().unwrap()) {
+                    return Err(Error::new(
+                        "invalid_arguments",
+                        "Use each work ID once across completed and remaining",
+                    ));
+                }
+            }
+        }
+        let mut sources = BTreeSet::new();
+        for cursor in checkpoint["cursors"].as_array().unwrap() {
+            if !sources.insert(s(cursor, "source")?) {
+                return Err(Error::new(
+                    "invalid_arguments",
+                    "Supply one cursor per source",
+                ));
+            }
+        }
+        self.evidence(&checkpoint["evidence"])?;
+        let progress = json!({"revision":revision+1,"updated_at":domain::now(),
+            "completed_count":checkpoint["completed"].as_array().unwrap().len(),
+            "remaining_count":checkpoint["remaining"].as_array().unwrap().len()});
+        state["runs"][id]["progress"] = progress.clone();
+        state["runs"][id]["checkpoint"] = checkpoint.clone();
+        Ok(json!({"run_id":id,"progress":progress}))
+    }
     pub(super) fn get_run(&self, args: &Value, state: &Value) -> Result<Value> {
         let id = s(args, "run_id")?;
         let run = state["runs"]
@@ -102,8 +141,34 @@ impl Engine {
             .filter(|a| a["run_id"] == id)
             .cloned()
             .collect();
+        // Inspect every action, including those beyond the requested page. A
+        // checkpoint never decides whether an external action may be repeated.
+        let mail: Vec<_> = pending_mail_actions(state)
+            .into_iter()
+            .filter(|row| row["run_id"] == id)
+            .collect();
+        let reconcile = attempts.iter().any(|attempt| {
+            matches!(
+                attempt["status"].as_str(),
+                Some("submitting" | "outcome_unknown")
+            )
+        }) || mail.iter().any(|row| row["status"] != "queued");
+        let resume_state = if reconcile {
+            "reconcile"
+        } else if run["status"] != "running" {
+            "finished"
+        } else if run.get("waiting").is_some() {
+            "waiting"
+        } else {
+            "continue"
+        };
+        let archive_actions: Vec<_> = mail
+            .iter()
+            .take(100)
+            .map(daily::public_archive_row)
+            .collect();
         Ok(
-            json!({"run":run,"attempts":attempts,"archive_actions":pending_mail_actions(state).into_iter().filter(|row|row["run_id"]==id).take(100).map(|row|daily::public_archive_row(&row)).collect::<Vec<_>>()}),
+            json!({"run":run,"attempts":attempts,"archive_actions":archive_actions,"resume_state":resume_state}),
         )
     }
     pub(super) fn events(&self, args: &Value, state: &Value) -> Result<Value> {
@@ -166,7 +231,17 @@ impl Engine {
     }
     pub(super) fn finish_run(&self, args: &Value, state: &mut Value) -> Result<Value> {
         let id = s(args, "run_id")?;
-        self.open_run(state, id)?;
+        let run = self.open_run(state, id)?;
+        if args["status"] == "completed"
+            && run["checkpoint"]["remaining"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        {
+            return Err(Error::new(
+                "invalid_state",
+                "Work remains in the checkpoint. Update it or finish as partial.",
+            ));
+        }
         self.evidence(&args["evidence"])?;
         let active = state["attempts"].as_object().unwrap().values().any(|a| {
             a["run_id"] == id

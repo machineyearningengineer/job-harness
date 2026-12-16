@@ -244,6 +244,7 @@ pub fn is_read_only(name: &str) -> Option<bool> {
         | "begin_mail_archive"
         | "daily_update"
         | "finish_run"
+        | "checkpoint_run"
         | "pause_run"
         | "resume_run"
         | "record_event"

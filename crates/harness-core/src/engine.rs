@@ -496,6 +496,7 @@ impl Engine {
             "get_run" => self.get_run(args, state),
             "list_events" => self.events(args, state),
             "finish_run" => self.finish_run(args, state),
+            "checkpoint_run" => self.checkpoint_run(args, state),
             "pause_run" => self.pause_run(args, state),
             "resume_run" => self.resume_run(args, state),
             "record_event" | "update_application" => self.record_event(tool, args, state, changes),
@@ -648,9 +649,11 @@ impl Engine {
                     .map(domain::attempt)
                     .collect();
                 let (rows, page) = domain::page(&rows, offset, limit);
-                Ok(
-                    json!({"run":domain::run(&raw["run"]),"attempts":rows,"page":page,"archive_actions":raw["archive_actions"]}),
-                )
+                let mut data = json!({"run":domain::run(&raw["run"]),"attempts":rows,"page":page,"archive_actions":raw["archive_actions"],"resume_state":raw["resume_state"]});
+                if let Some(checkpoint) = raw["run"].get("checkpoint") {
+                    data["checkpoint"] = checkpoint.clone();
+                }
+                Ok(data)
             }
             "list_events" => {
                 let events:Vec<_>=raw["events"].as_array().unwrap().iter().map(|e|{let mut event=json!({"idempotency_key":e["idempotency_key"],"tool":e["tool"],"at":e["at"]});if let Some(v)=e.get("run_id"){event["run_id"]=v.clone();}
@@ -892,6 +895,7 @@ fn recovery(code: &str) -> &'static str {
         "missing_resource" => {
             "Configure or create the missing ledger file; do not substitute another identity."
         }
+        "stale_checkpoint" => "Read get_run, reconcile the work list and use its current revision.",
         "pending_recovery" => "Call rebuild_pipeline to finish the interrupted local update.",
         "recovery_conflict" => {
             "Inspect pending and current records; preserve both and reconcile deliberately."

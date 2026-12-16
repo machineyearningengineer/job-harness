@@ -2579,3 +2579,69 @@ fn changed_workflow_defaults_keep_their_old_values() {
         "add the replaced values to resources/workflows-past.json"
     );
 }
+
+#[test]
+fn checkpoint_survives_restart_and_never_overrides_live_attempts() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 2);
+    let snapshot = json!({"completed":["one"],"remaining":["two"],"cursors":[{"source":"employer","cursor":"page2"}],"evidence":["applications/acme-engineer-123.md"]});
+    let args =
+        json!({"run_id":run,"expected_revision":0,"checkpoint":snapshot,"idempotency_key":"cp"});
+    let saved = call(&h, "checkpoint_run", args.clone());
+    drop(h);
+    let h = Engine::open(dir.path()).unwrap();
+    assert_eq!(saved, call(&h, "checkpoint_run", args.clone()));
+    let boot = h.call("bootstrap", &json!({"operation":"apply"}));
+    assert_eq!(
+        boot["data"]["health"]["unfinished_runs"][0]["progress"]["remaining_count"],
+        1
+    );
+    assert!(
+        boot["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["tool"] == "get_run" && step["arguments"]["run_id"] == run)
+    );
+    let read = || call(&h, "get_run", json!({"run_id":run}));
+    assert_eq!(read()["checkpoint"], snapshot);
+    assert_eq!(read()["resume_state"], "continue");
+    let mut next = args;
+    next["idempotency_key"] = json!("cp2");
+    assert_eq!(
+        h.call("checkpoint_run", &next)["error"]["code"],
+        "stale_checkpoint"
+    );
+    next["expected_revision"] = json!(1);
+    next["checkpoint"]["remaining"] = json!(["one"]);
+    assert_eq!(
+        h.call("checkpoint_run", &next)["error"]["code"],
+        "invalid_arguments"
+    );
+    next["checkpoint"]["remaining"] = json!([]);
+    call(
+        &h,
+        "pause_run",
+        json!({"run_id":run,"question":"Which role?","context":"Two open roles","idempotency_key":"pause"}),
+    );
+    assert_eq!(read()["resume_state"], "waiting");
+    assert_eq!(
+        h.call("checkpoint_run", &next)["error"]["code"],
+        "invalid_state"
+    );
+    call(
+        &h,
+        "resume_run",
+        json!({"run_id":run,"answer":"The first","idempotency_key":"answer"}),
+    );
+    let packet = prepare(&h, &run, "prepare");
+    call(
+        &h,
+        "begin_submission",
+        json!({"attempt_id":packet["attempt_id"],"idempotency_key":"begin"}),
+    );
+    assert_eq!(call(&h, "checkpoint_run", next)["progress"]["revision"], 2);
+    assert_eq!(read()["resume_state"], "reconcile");
+    assert_eq!(read()["attempts"][0]["status"], "submitting");
+}
