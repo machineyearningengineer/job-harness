@@ -1045,3 +1045,58 @@ fn watch_open_shows_each_pause_and_keeps_watching() {
             .all(|l| l.starts_with("view --session ") && l.ends_with("--exit-on-close"))
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_pinned_browser_is_what_agents_get_and_nothing_else_follows_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // A stand-in Relay that reports which browser it was asked for.
+    std::fs::write(bin.join("browser-relay"), "#!/bin/sh\necho \"$@\"\n").unwrap();
+    std::fs::set_permissions(
+        bin.join("browser-relay"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let jh = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_job-harness"))
+            .arg("browser")
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        )
+    };
+    // A source build keeps the pin beside its development settings, so start clean.
+    jh(&["pin"]);
+    assert_eq!(jh(&["mcp"]).1, "mcp --session jobs");
+    assert_eq!(
+        jh(&["pin", "--browser", "mac-chrome"]).1,
+        r#"{"pinned":"mac-chrome"}"#
+    );
+    assert_eq!(jh(&["mcp"]).1, "mcp --session mac-chrome");
+    assert_eq!(jh(&["mcp", "--run-id", "t"]).1, "mcp --session jobs-t");
+    assert_eq!(
+        jh(&["mcp", "--browser", "desk-jobs"]).1,
+        "mcp --session desk-jobs"
+    );
+    // Only an agent's own route follows the pin: never serve, status or a remote host.
+    assert_eq!(jh(&["status"]).1, "status --session jobs");
+    assert!(
+        jh(&["mcp", "--ssh", "desk"])
+            .1
+            .starts_with("mcp --session jobs ")
+    );
+    assert!(!jh(&["pin", "--browser", "../escape"]).0);
+    assert!(!jh(&["mcp", "--browser", "a", "--run-id", "t"]).0);
+    assert_eq!(jh(&["pin"]).1, r#"{"pinned":null}"#);
+    assert_eq!(jh(&["mcp"]).1, "mcp --session jobs");
+}

@@ -27,7 +27,13 @@ pub fn available() -> bool {
         p.join("browser-relay")
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }) && UnixStream::connect(PathBuf::from(home).join(".browser-relay/jobs/agent.sock")).is_ok()
+    }) && UnixStream::connect(
+        PathBuf::from(home)
+            .join(".browser-relay")
+            .join(pinned().unwrap_or_else(|| "jobs".into()))
+            .join("agent.sock"),
+    )
+    .is_ok()
 }
 #[cfg(not(unix))]
 pub fn available() -> bool {
@@ -43,6 +49,34 @@ pub(crate) enum Action {
     Watch,
     Mcp,
     Duplex,
+    /// Pin --browser NAME for this host's agents. Without --browser, unpin.
+    Pin,
+}
+
+/// Holds only a browser identity name. The browser's cookies, passkeys and profile
+/// stay in its own storage on its own host.
+fn pin_path() -> anyhow::Result<PathBuf> {
+    Ok(crate::host::settings_path()?.with_file_name("browser"))
+}
+/// The identity agents on this host use, read once when an agent's browser starts.
+pub fn pinned() -> Option<String> {
+    let name = std::fs::read_to_string(pin_path().ok()?).ok()?;
+    Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+}
+fn identity_name(name: &str) -> anyhow::Result<&str> {
+    if (1..=48).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(name)
+    } else {
+        Err(HarnessError::new(
+            "invalid_arguments",
+            "Use a browser name of 1 to 48 letters, digits, underscores or hyphens, as browser-relay list shows it.",
+        )
+        .into())
+    }
 }
 
 #[derive(Args)]
@@ -55,6 +89,10 @@ pub(crate) struct Browser {
     /// Stable application record path. Only a digest is sent to the browser host.
     #[arg(long, conflicts_with = "run_id")]
     application: Option<String>,
+    /// A named browser identity, such as `mac-chrome` from `browser-relay duplex`. MCP
+    /// without --run-id or --application uses the pinned one, else the jobs session.
+    #[arg(long, conflicts_with_all = ["run_id", "application"])]
+    browser: Option<String>,
     /// Start dedicated local Chrome with system passkeys (serve or duplex).
     #[arg(long)]
     passkeys: bool,
@@ -81,7 +119,18 @@ impl Browser {
 
     fn command(&self) -> anyhow::Result<Command> {
         let invalid = |s| HarnessError::new("invalid_arguments", s);
+        // Only an agent's own route follows the pin. Serving or watching a pinned
+        // name from this host would start or observe the wrong browser.
+        let chosen = self.browser.clone().or_else(|| {
+            (self.action == Action::Mcp
+                && self.ssh.is_none()
+                && self.run_id.is_none()
+                && self.application.is_none())
+            .then(pinned)
+            .flatten()
+        });
         let name = match &self.run_id {
+            _ if chosen.is_some() => identity_name(chosen.as_deref().unwrap())?.to_owned(),
             None if self.application.is_some() => {
                 let record = self.application.as_deref().unwrap();
                 if !record.starts_with("applications/")
@@ -166,6 +215,29 @@ impl Browser {
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
                 }
             }
+        }
+        if self.action == Action::Pin {
+            if self.ssh.is_some() || self.run_id.is_some() || self.application.is_some() {
+                return Err(HarnessError::new(
+                    "invalid_arguments",
+                    "Pin with --browser NAME only, on the agent host.",
+                )
+                .into());
+            }
+            let path = pin_path()?;
+            match &self.browser {
+                Some(name) => {
+                    identity_name(name)?;
+                    std::fs::create_dir_all(path.parent().unwrap())?;
+                    std::fs::write(&path, format!("{name}\n"))?;
+                }
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                },
+            }
+            println!("{}", json!({"pinned": self.browser}));
+            return Ok(());
         }
         let mut cmd = self.command()?;
         if self.action == Action::Mcp {
@@ -362,6 +434,7 @@ mod tests {
             identity: Some("a key".into()),
             uploads: None,
             application: None,
+            browser: None,
             passkeys: false,
             open: false,
             no_open: false,
