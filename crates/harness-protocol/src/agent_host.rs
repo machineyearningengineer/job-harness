@@ -30,20 +30,25 @@
 //!   restarted and its turns and events are gone. A client that falls too far behind is
 //!   disconnected; it reattaches from the last seq it saw.
 //!
+//! Each session's `cwd` and `mcpServers` are kept in a 0600 file beside the socket, so
+//! a restarted host reopens it the same way. A host whose own executable was replaced
+//! stops taking new requests once none is running, hangs up and exits with
+//! [`SWITCH_EXIT`], for its service manager to start the new build; `jh acp` reconnects.
+//!
 //! Nothing here knows which agent it runs.
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 
 /// Each session keeps at most this many events for replay...
@@ -57,6 +62,8 @@ pub const PERMISSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const AGENT_IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
 /// An open session with no request in flight for this long is closed in its agent.
 pub const SESSION_IDLE_CLOSE: Duration = Duration::from_secs(10 * 60);
+/// The exit status of a host that stopped for its replaced executable.
+pub const SWITCH_EXIT: i32 = 75;
 /// Lines queued for one client before its attach streams wait (and then fall behind).
 const OUTBOX: usize = 256;
 
@@ -137,13 +144,59 @@ struct Use {
     busy: usize,
 }
 
-/// The sessions an agent process has open, those it is opening again (whose replayed
-/// history is not logged), and the `cwd` and `mcpServers` each was opened with.
+/// The sessions an agent process has open and those it is opening again (whose
+/// replayed history is not logged).
 #[derive(Default)]
 struct Opened {
     open: HashMap<String, Use>,
     quiet: HashSet<String>,
-    how: HashMap<String, Value>,
+}
+
+/// The `cwd` and `mcpServers` each agent's sessions were opened with, kept in `file`.
+struct Hows {
+    file: std::path::PathBuf,
+    map: Mutex<HashMap<String, HashMap<String, Value>>>,
+}
+
+impl Hows {
+    fn load(file: std::path::PathBuf) -> Self {
+        let map = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            file,
+            map: Mutex::new(map),
+        }
+    }
+
+    fn get(&self, agent: &str, session: &str) -> Option<Value> {
+        self.map.lock().unwrap().get(agent)?.get(session).cloned()
+    }
+
+    fn set(&self, agent: &str, session: &str, how: Option<Value>) {
+        let mut map = self.map.lock().unwrap();
+        let sessions = map.entry(agent.to_owned()).or_default();
+        match how {
+            Some(how) => sessions.insert(session.to_owned(), how),
+            None => sessions.remove(session),
+        };
+        let part = self.file.with_extension("part");
+        let saved = (|| {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&part)?
+                .write_all(&serde_json::to_vec(&*map)?)?;
+            std::fs::rename(&part, &self.file)
+        })();
+        if let Err(err) = saved {
+            eprintln!("job-harness: could not save how to reopen sessions: {err}");
+        }
+    }
 }
 struct Proc {
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
@@ -152,6 +205,8 @@ struct Proc {
     init: Value,
     used: Arc<Mutex<Instant>>,
     sessions: Sessions,
+    agent: String,
+    hows: Arc<Hows>,
     _child: tokio::process::Child,
 }
 
@@ -225,6 +280,31 @@ struct Host {
     /// Permission requests waiting for an answer, with their timeout task.
     waiting: Mutex<HashMap<(String, String), Waiting>>,
     clients: AtomicU64,
+    hows: Arc<Hows>,
+    /// This executable and its identity when the host started.
+    exe: Option<(std::path::PathBuf, FileId)>,
+    /// Requests that may start agent work, running now.
+    active: AtomicU64,
+    /// Set while stopping for a new build: such requests are refused.
+    draining: AtomicBool,
+    /// Turns true when the host stops, which hangs up on every client.
+    closing: watch::Sender<bool>,
+}
+
+type FileId = (u64, i64, i64);
+
+fn file_id(path: &std::path::Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.ino(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// Counts a request in [`Host::active`] until dropped.
+struct Active<'a>(&'a AtomicU64);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// `NAME=COMMAND` pairs. Each command runs with `sh -lc`, so it finds what the
@@ -331,6 +411,8 @@ impl Host {
             init: reply["result"].clone(),
             used,
             sessions,
+            agent: name.to_owned(),
+            hows: self.hows.clone(),
             _child: child,
         });
         *slot = Some(proc.clone());
@@ -503,7 +585,7 @@ impl Host {
                     busy: 0,
                 };
                 sessions.open.entry(opened.to_owned()).or_insert(open);
-                sessions.how.insert(opened.to_owned(), how);
+                proc.hows.set(&proc.agent, opened, Some(how));
             }
             return reply;
         };
@@ -523,7 +605,7 @@ impl Host {
                     busy: 1,
                 };
                 sessions.open.insert(session.to_owned(), open);
-                let mut how = sessions.how.get(session).cloned().unwrap_or(json!({}));
+                let mut how = proc.hows.get(&proc.agent, session).unwrap_or(json!({}));
                 how["sessionId"] = json!(session);
                 Some((reopen, how))
             } else {
@@ -554,7 +636,7 @@ impl Host {
         let mut sessions = proc.sessions.lock().unwrap();
         if method == "session/close" && reply.get("error").is_none() {
             sessions.open.remove(session);
-            sessions.how.remove(session);
+            proc.hows.set(&proc.agent, session, None);
         } else if let Some(open) = sessions.open.get_mut(session) {
             open.busy = open.busy.saturating_sub(1);
             open.used = Instant::now();
@@ -612,6 +694,27 @@ impl Host {
         }
     }
 
+    /// Whether this host's executable was replaced since it started.
+    fn replaced(&self) -> bool {
+        self.exe
+            .as_ref()
+            .is_some_and(|(path, id)| file_id(path) != Some(*id))
+    }
+
+    /// Refuse new agent work if none is running now; false, and nothing refused, if
+    /// some is.
+    fn drain(&self) -> bool {
+        if self.active.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        self.draining.store(true, Ordering::SeqCst);
+        if self.active.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        self.draining.store(false, Ordering::SeqCst);
+        false
+    }
+
     async fn client(self: Arc<Self>, stream: tokio::net::UnixStream) {
         self.clients.fetch_add(1, Ordering::Relaxed);
         let (read, mut write) = stream.into_split();
@@ -629,7 +732,13 @@ impl Host {
             }
         });
         let mut lines = BufReader::new(read).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut closing = self.closing.subscribe();
+        loop {
+            let line = tokio::select! {
+                line = lines.next_line() => line,
+                _ = closing.wait_for(|closing| *closing) => break,
+            };
+            let Ok(Some(line)) = line else { break };
             if let Ok(request) = serde_json::from_str::<Value>(&line) {
                 // Requests run on: a prompt finishes, and logs its end, without its client.
                 tokio::spawn(self.clone().handle(request, out.clone()));
@@ -645,7 +754,19 @@ impl Host {
             body["id"] = request["id"].clone();
             let _ = out.send(Some(body.to_string())).await;
         };
-        match request["op"].as_str().unwrap_or_default() {
+        let op = request["op"].as_str().unwrap_or_default();
+        let _active = if matches!(op, "init" | "agents" | "call") {
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let active = Active(&self.active);
+            if self.draining.load(Ordering::SeqCst) {
+                let refused = "The desk is switching to a new build; this was not sent";
+                return reply(json!({"error":{"code":-32003,"message":refused}})).await;
+            }
+            Some(active)
+        } else {
+            None
+        };
+        match op {
             "init" => {
                 reply(match self.proc(&agent).await {
                     Ok(proc) => json!({"result":proc.init}),
@@ -738,15 +859,18 @@ impl Host {
     }
 }
 
-/// Serve `agents` on a 0600 socket at `path` until stopped.
+/// Serve `agents` on a 0600 socket at `path`. It returns once this executable was
+/// replaced and nothing was running; the caller exits with [`SWITCH_EXIT`].
 pub async fn run(path: &std::path::Path, agents: Vec<(String, String)>) -> anyhow::Result<()> {
-    serve(path, agents, SESSION_IDLE_CLOSE).await
+    let exe = std::env::current_exe()?;
+    serve(path, agents, SESSION_IDLE_CLOSE, Some(exe)).await
 }
 
 async fn serve(
     path: &std::path::Path,
     agents: Vec<(String, String)>,
     session_idle: Duration,
+    exe: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     let listener = crate::remote::bind_unix(path, 0o600)?;
     eprintln!(
@@ -767,18 +891,37 @@ async fn serve(
         logs: Mutex::default(),
         waiting: Mutex::default(),
         clients: AtomicU64::new(0),
+        hows: Arc::new(Hows::load(path.with_extension("sessions"))),
+        exe: exe.and_then(|exe| Some((exe.clone(), file_id(&exe)?))),
+        active: AtomicU64::new(0),
+        draining: AtomicBool::new(false),
+        closing: watch::channel(false).0,
     });
     let reaper = host.clone();
-    tokio::spawn(async move {
+    let mut switched = tokio::spawn(async move {
         loop {
             tokio::time::sleep(session_idle.min(Duration::from_secs(60))).await;
             reaper.reap(session_idle).await;
+            if reaper.replaced() && reaper.drain() {
+                return;
+            }
         }
     });
     loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(host.clone().client(stream));
+        tokio::select! {
+            accepted = listener.accept() => {
+                tokio::spawn(host.clone().client(accepted?.0));
+            }
+            _ = &mut switched => break,
+        }
     }
+    drop(listener);
+    eprintln!("job-harness agent host: a new build is installed; stopping for it");
+    host.closing.send_replace(true);
+    for agent in &host.agents {
+        *agent.proc.lock().await = None; // dropping the child stops it
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -837,7 +980,8 @@ mod tests {
     /// (saying `closed`), and reopens only with the servers it was made with. A prompt
     /// streams five chunks, asks for permission, then streams the answer and ends the
     /// turn; the prompts `quick`, `hold` (until cancelled), `flood` and `crash` do what
-    /// they say, and `ask` asks a question and streams the answer.
+    /// they say, `ask` asks a question and streams the answer, and `servers` streams the
+    /// `cwd` and server commands its session was opened with.
     const FAKE_AGENT: &str = r#"
 import json, os, sys, time
 def send(m): print(json.dumps(m), flush=True)
@@ -846,6 +990,7 @@ def end(reason): send({"jsonrpc":"2.0","id":prompt,"result":{"stopReason":reason
 prompt = None
 sessions = set()
 servers = []
+cwd = None
 for line in sys.stdin:
     m = json.loads(line)
     method, params = m.get("method"), m.get("params", {})
@@ -860,11 +1005,13 @@ for line in sys.stdin:
             assert server["command"] == "/trusted"
             assert server["env"][0]["name"] == "ACP_SESSION_TAG"
             chunk(server["env"][0]["value"])
-        servers = params["mcpServers"]
+        servers, cwd = params["mcpServers"], params["cwd"]
         sessions.add("s1")
         send({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s1"}})
     elif method == "session/load":
-        assert [s["command"] for s in params["mcpServers"]] == [s["command"] for s in servers]
+        if cwd is not None:
+            assert [s["command"] for s in params["mcpServers"]] == [s["command"] for s in servers]
+        servers, cwd = params["mcpServers"], params["cwd"]
         chunk("history")
         sessions.add(params["sessionId"])
         send({"jsonrpc":"2.0","id":m["id"],"result":{}})
@@ -882,6 +1029,9 @@ for line in sys.stdin:
         elif text == "crash":
             os._exit(1)
         elif text == "quick":
+            end("end_turn")
+        elif text == "servers":
+            chunk(json.dumps([cwd] + [s["command"] for s in servers]))
             end("end_turn")
         elif text == "ask":
             send({"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Role?","requestedSchema":{"type":"object","properties":{"role":{"type":"string"}}}}})
@@ -921,7 +1071,7 @@ for line in sys.stdin:
         all.extend(agents.iter().map(|(a, c)| (a.to_string(), c.to_string())));
         tokio::spawn({
             let socket = socket.clone();
-            async move { serve(&socket, all, session_idle).await.unwrap() }
+            async move { serve(&socket, all, session_idle, None).await.unwrap() }
         });
         while !socket.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1317,6 +1467,98 @@ for line in sys.stdin:
             (&lost["id"], &lost["error"]["code"]),
             (&json!(9), &json!(-32003))
         );
+    }
+
+    /// A host whose executable is replaced finishes the turn it is running, then stops;
+    /// `jh acp` waits for the next host, and the chat goes on with the session opened
+    /// the same way and none of its history sent again.
+    #[tokio::test]
+    async fn a_new_build_takes_over_once_the_turn_ends_and_the_chat_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.py");
+        std::fs::write(&script, FAKE_AGENT).unwrap();
+        let exe = dir.path().join("jh");
+        std::fs::write(&exe, "old").unwrap();
+        let path = dir.path().join("a.sock");
+        let start = |exe: Option<std::path::PathBuf>| {
+            let (path, agents) = (
+                path.clone(),
+                vec![("fake".to_owned(), format!("python3 {}", script.display()))],
+            );
+            tokio::spawn(async move { serve(&path, agents, Duration::from_millis(200), exe).await })
+        };
+        let old = start(Some(exe.clone()));
+        let cfg = dir.path().join("servers.json");
+        std::fs::write(&cfg, r#"[{"name":"tools","command":"/trusted"}]"#).unwrap();
+        let (local, remote) = UnixStream::pair().unwrap();
+        let (rx, tx) = remote.into_split();
+        tokio::spawn({
+            let (path, cfg) = (path.clone(), cfg.clone());
+            async move {
+                crate::acp::proxy(&path, "fake", Some("/pinned".as_ref()), Some(&cfg), rx, tx)
+                    .await
+                    .unwrap()
+            }
+        });
+        let (rx, mut tx) = local.into_split();
+        let mut rx = BufReader::new(rx).lines();
+        send(
+            &mut tx,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+        )
+        .await;
+        next(&mut rx).await;
+        send(&mut tx, json!({"id":2,"method":"session/new","params":{}})).await;
+        let tag = "org.job-harness/acp-session";
+        let mark = next(&mut rx).await["result"]["_meta"][tag].clone();
+        next(&mut rx).await; // the tag the agent's server got
+
+        send(&mut tx,json!({"id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"text":"hold"}]}})).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(dir.path().join("jh.new"), "new").unwrap();
+        std::fs::rename(dir.path().join("jh.new"), &exe).unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!old.is_finished(), "stopped mid-turn");
+        send(
+            &mut tx,
+            json!({"method":"session/cancel","params":{"sessionId":"s1"}}),
+        )
+        .await;
+        let mut texts = Vec::new();
+        let mut record = |event: Value| {
+            texts.push(event["params"]["update"]["content"]["text"].clone());
+            event
+        };
+        loop {
+            let event = record(next(&mut rx).await);
+            if event["id"] == 3 {
+                assert_eq!(event["result"]["stopReason"], "cancelled");
+                break;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), old)
+            .await
+            .expect("the old host stops once idle")
+            .unwrap()
+            .unwrap();
+
+        // The service manager starts the new build; the chat's next prompt reaches it.
+        let new = start(None);
+        send(&mut tx,json!({"id":4,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"text":"servers"}]}})).await;
+        loop {
+            let event = record(next(&mut rx).await);
+            if event["id"] == 4 {
+                assert_eq!(event["result"]["stopReason"], "end_turn", "{event}");
+                break;
+            }
+            assert_eq!(event["params"]["_meta"][tag], mark);
+        }
+        assert!(
+            texts.contains(&json!(r#"["/pinned", "/trusted"]"#)),
+            "{texts:?}"
+        );
+        assert!(!texts.contains(&json!("history")), "{texts:?}");
+        new.abort();
     }
 
     #[tokio::test]

@@ -282,6 +282,8 @@ async fn serve_unix(root: &Path, path: &Path, owner: Option<Owner>) -> anyhow::R
 pub struct Client {
     http: reqwest::Client,
     endpoint: String,
+    /// How long a call waits for a server that is not listening, as while it restarts.
+    wait: Duration,
 }
 
 impl Client {
@@ -303,19 +305,30 @@ impl Client {
                 .unix_socket(path)
                 .build()?,
             endpoint: format!("unix:{path}"),
+            wait: Duration::from_secs(30),
         })
     }
 
-    /// The server's envelope. Without one, a 4xx is the request's fault and is not
-    /// retried; anything else is `remote_unavailable`.
+    /// The server's envelope. A call no server took, as while one restarts, is sent
+    /// again for up to `wait`. Without an envelope, a 4xx is the request's fault and is
+    /// not retried; anything else is `remote_unavailable`.
     pub async fn call(&self, tool: &str, arguments: &Value) -> Value {
         let arguments = with_session(tool, arguments, |name| std::env::var(name).ok());
-        let response = self
-            .http
-            .post("http://localhost/v1/call")
-            .json(&json!({"tool": tool, "arguments": arguments}))
-            .send()
-            .await;
+        let started = std::time::Instant::now();
+        let response = loop {
+            let response = self
+                .http
+                .post("http://localhost/v1/call")
+                .json(&json!({"tool": tool, "arguments": arguments}))
+                .send()
+                .await;
+            match response {
+                Err(err) if err.is_connect() && started.elapsed() < self.wait => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                response => break response,
+            }
+        };
         match response {
             Ok(response) => {
                 let status = response.status();
@@ -493,17 +506,14 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
         tokio::spawn({
             let (ledger, socket) = (ledger.clone(), socket.clone());
-            async move { serve_unix(&ledger, &socket, None).await }
-        });
-        let client = Client::new(&format!("unix:{}", socket.display())).unwrap();
-        let mut ok = json!(null);
-        for _ in 0..50 {
-            ok = client.call("bootstrap", &json!({})).await;
-            if ok["ok"] == true {
-                break;
+            async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                serve_unix(&ledger, &socket, None).await
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        });
+        // A call made before the server listens waits for it, as across a restart.
+        let client = Client::new(&format!("unix:{}", socket.display())).unwrap();
+        let ok = client.call("bootstrap", &json!({})).await;
         assert_eq!(ok["ok"], true, "{ok}");
         assert!(ok["data"]["cli_fallback"].is_null());
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
@@ -534,8 +544,9 @@ mod tests {
             .await;
         assert_eq!(too_big["error"]["code"], "invalid_arguments", "{too_big}");
         assert_eq!(too_big["error"]["retryable"], false);
-        let gone =
+        let mut gone =
             Client::new(&format!("unix:{}", dir.path().join("gone.sock").display())).unwrap();
+        gone.wait = Duration::ZERO;
         assert_eq!(
             gone.call("bootstrap", &json!({})).await["error"]["code"],
             "remote_unavailable"

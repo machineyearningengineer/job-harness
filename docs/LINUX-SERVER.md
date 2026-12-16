@@ -141,7 +141,7 @@ Latch gates.
 The server owns each turn.
 
 - A turn keeps going while the app is closed or offline; on reconnect the app picks up where it left off. Each session keeps its last 1,000 events (up to 4 MB).
-- If the host restarts, the turn in flight is lost; agents that support `session/load` (Hermes does) keep the conversation.
+- If the host crashes, the turn in flight is lost; agents that support `session/load` keep the conversation. An update never cuts a turn off: see [Update](#update).
 - Permission requests from the agent appear in the chat. Unanswered ones are cancelled after 10 minutes.
 - An idle agent with no app attached stops after 30 minutes and restarts on the next message.
 - A session with nothing running for 10 minutes is closed in an agent that can reopen it, so its MCP servers and connections are freed; the next message reopens it with the same servers.
@@ -221,6 +221,11 @@ Re-run the installer on the server; it replaces the binary and restarts `job-har
 ```sh
 curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/job-harness/main/scripts/get.sh | sh
 ```
+
+Nothing running is interrupted:
+
+- The agent host notices its binary was replaced. Once no turn is running it refuses new work for a moment, stops with status 75, and systemd starts the new build. Connected chats (`jh acp`) wait up to a minute for it and carry on: each session reopens with the same directory and MCP servers, without its history sent again.
+- A ledger call made while `jh serve` restarts waits up to 30 seconds for it.
 
 Pin a version with `JOB_HARNESS_VERSION=v0.6.0` before `sh`. If the ledger and binary disagree on format, every command says which version the ledger needs; nothing is converted automatically.
 
