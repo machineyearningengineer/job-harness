@@ -226,4 +226,6 @@ Pin a version with `JOB_HARNESS_VERSION=v0.6.0` before `sh`. If the ledger and b
 
 ## Remove
 
-`jh service uninstall` stops and removes the units, including the agent host's. The ledger and its git history stay as they are.
+To keep the jobs browser running too, install [Browser Relay](BROWSER-RELAY.md) and run `jh service install-browser --uploads DIR`. It starts `job-harness-browser.service` (`jh browser serve`). Put host settings, such as `BROWSER_RELAY_FULL` for a specific Chrome, in a drop-in with `systemctl --user edit job-harness-browser`.
+
+`jh service uninstall` stops and removes the units, including the agent host's and the browser's; browser profiles stay. The ledger and its git history stay as they are.
