@@ -2645,3 +2645,44 @@ fn checkpoint_survives_restart_and_never_overrides_live_attempts() {
     assert_eq!(read()["resume_state"], "reconcile");
     assert_eq!(read()["attempts"][0]["status"], "submitting");
 }
+
+#[test]
+fn event_pages_filter_before_paging_and_advance_across_new_commits() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 1);
+    let mut state = h.load_state().unwrap();
+    for i in 1..=10000 {
+        let mut event = json!({"tool":"fixture","idempotency_key":format!("k{i}"),"at":domain::now(),"request_sha256":"fixture","result":{}});
+        if i % 2 == 0 {
+            event["run_id"] = json!(run);
+        }
+        state["events"].as_array_mut().unwrap().push(event);
+    }
+    crate::state::save(dir.path(), &state).unwrap();
+    let list = |args| call(&h, "list_events", args);
+    let page = list(json!({"run_id":run,"limit":2,"offset":1}));
+    assert_eq!(page["page"]["total"], 5001); // start_run carries result.run_id
+    assert_eq!(page["events"][0]["idempotency_key"], "k9998");
+    assert_eq!(page["page"]["next_offset"], 3);
+    assert_eq!(
+        list(json!({"idempotency_key":"k4","run_id":run}))["page"]["total"],
+        1
+    );
+    assert_eq!(
+        list(json!({"idempotency_key":"k3","run_id":run}))["page"]["total"],
+        0
+    );
+    let delta = list(json!({"after_key":"k9998","limit":1}));
+    assert_eq!(delta["events"][0]["idempotency_key"], "k9999");
+    h.record_external("fixture", "new", &json!({}), &json!({}))
+        .unwrap();
+    let delta = list(json!({"after_key":"k9999"}));
+    assert_eq!(delta["events"][0]["idempotency_key"], "k10000");
+    assert_eq!(delta["events"][1]["idempotency_key"], "new");
+    assert_eq!(list(json!({"after_key":"new"}))["events"], json!([]));
+    assert_eq!(
+        h.call("list_events", &json!({"after_key":"missing"}))["error"]["code"],
+        "stale_cursor"
+    );
+}

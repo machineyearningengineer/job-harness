@@ -23,7 +23,7 @@ export interface ToolArguments {
   "get_run": { "run_id": string; "offset"?: number; "limit"?: number; };
   "inspect_tools": { "names"?: Array<string>; "include_schemas"?: boolean; };
   "intake_note": { "text": string; "source_kind": "personal_notes" | "transcript" | "provider_summary" | "generated_summary"; "source_label"?: string; "source_uri"?: string; "occurred_at"?: string; "speakers"?: Array<string>; "links"?: Array<{ "kind": "application" | "project"; "path": string; }>; "idempotency_key": string; "occurred_period"?: (string) | (null); "valid_from"?: (string) | (null); "valid_to"?: (string) | (null); "supersedes"?: (string) | (null); "source_group"?: (string) | (null); };
-  "list_events": { "idempotency_key"?: string; "run_id"?: string; "offset"?: number; "limit"?: number; };
+  "list_events": { "idempotency_key"?: string; "run_id"?: string; "offset"?: number; "limit"?: number; "after_key"?: string; };
   "list_notes": { "offset"?: number; "limit"?: number; "include_archived"?: boolean; };
   "list_operations": Record<string, JsonValue>;
   "pause_run": { "run_id": string; "question": string; "options"?: Array<string>; "context": string; "idempotency_key": string; };

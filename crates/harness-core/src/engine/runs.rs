@@ -171,26 +171,6 @@ impl Engine {
             json!({"run":run,"attempts":attempts,"archive_actions":archive_actions,"resume_state":resume_state}),
         )
     }
-    pub(super) fn events(&self, args: &Value, state: &Value) -> Result<Value> {
-        let rows: Vec<Value> = state["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| {
-                (args.get("idempotency_key").is_none()
-                    || args["idempotency_key"] == e["idempotency_key"])
-                    && (args.get("run_id").is_none()
-                        || args["run_id"] == e["run_id"]
-                        || args["run_id"] == e["result"]["run_id"])
-            })
-            .cloned()
-            .collect();
-        let offset = n(args, "offset", 0);
-        let limit = n(args, "limit", 10);
-        Ok(
-            json!({"events":rows.iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total_matches":rows.len()}),
-        )
-    }
     /// Park a run on a question for the person. Its reservations stay; nothing can begin until resume_run.
     pub(super) fn pause_run(&self, args: &Value, state: &mut Value) -> Result<Value> {
         let id = s(args, "run_id")?;

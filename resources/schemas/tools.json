@@ -2436,6 +2436,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 50
+        },
+        "after_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000,
+          "description": "Only events after this existing idempotency key, oldest new event first. Advance with the last returned key and offset zero."
         }
       },
       "required": [],
