@@ -398,6 +398,8 @@ fn compound_preparation_replays_and_begin_is_one_shot() {
         call(&h, "begin_submission", args.clone())["ready_for_single_submit"],
         true
     );
+    drop(h);
+    let h = Engine::open(dir.path()).unwrap();
     assert_eq!(
         call(&h, "begin_submission", args)["ready_for_single_submit"],
         false

@@ -96,9 +96,12 @@ fn open_connection(path: &Path) -> Result<Connection> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
+    // A commit can grant permission for a single irreversible host action.
+    // Sync the WAL before returning, including when another connection keeps it open.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS meta (
@@ -633,6 +636,24 @@ pub fn save(root: &Path, value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn each_coordinator_connection_syncs_commits_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path()).unwrap();
+        let path = db_path(dir.path()).unwrap();
+        let reader = open_connection(&path).unwrap();
+        let writer = open_connection(&path).unwrap();
+        for conn in [reader, writer] {
+            let mode: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, 2);
+            let full: bool = conn
+                .query_row("PRAGMA fullfsync", [], |r| r.get(0))
+                .unwrap();
+            assert!(full);
+        }
+    }
     #[test]
     fn reads_touch_only_files_a_watcher_ignores() {
         let dir = tempfile::tempdir().unwrap();
