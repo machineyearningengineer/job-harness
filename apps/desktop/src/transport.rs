@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
+    sync::{Arc, Mutex, mpsc::Sender},
     time::Duration,
 };
 use uuid::Uuid;
@@ -198,6 +198,16 @@ pub struct ProfileSettings {
     pub schedule_max_per_day: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct SavedRun {
+    pub saved_at: String,
+    pub id: Uuid,
+    pub operation: String,
+    pub completed: u64,
+    pub remaining: u64,
+    pub waiting: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceSnapshot {
     pub total_records: usize,
@@ -217,6 +227,7 @@ pub struct WorkspaceSnapshot {
     pub suggest_new_track: bool,
     pub unmatched_track_titles: Vec<String>,
     pub unfinished_runs: u64,
+    pub saved_runs: Vec<SavedRun>,
     pub unresolved_attempts: u64,
     pub healthy: bool,
     pub status_note: String,
@@ -260,6 +271,13 @@ pub struct WorkspaceClient {
     pub target: WorkspaceTarget,
     http: reqwest::blocking::Client,
     base: String,
+    activity: Arc<Mutex<ActivityWindow>>,
+}
+
+#[derive(Default)]
+struct ActivityWindow {
+    newest_first: Vec<Value>,
+    legacy_server: bool,
 }
 
 /// An HTTP client for `url` (`unix:PATH` or `http://...`) and the base its paths go under.
@@ -311,7 +329,12 @@ impl WorkspaceClient {
             WorkspaceTarget::Local(_) => "",
         };
         let (http, base) = http_client(url, Some(Duration::from_secs(10)));
-        Self { target, http, base }
+        Self {
+            target,
+            http,
+            base,
+            activity: Default::default(),
+        }
     }
 
     pub fn call(&self, tool: &str, arguments: Value) -> Result<Value> {
@@ -334,37 +357,92 @@ impl WorkspaceClient {
         }
     }
 
-    pub fn load_snapshot(&self) -> Result<WorkspaceSnapshot> {
-        // Three independent reads; over a tunnel each is a round trip, so send them
-        // together and build the board when the slowest arrives.
-        let (batch, records, remote_health) = std::thread::scope(|scope| {
-            let records = scope.spawn(|| self.load_records());
-            let health = scope.spawn(|| self.remote_health());
+    // Share only the latest activity window across refreshes of this client.
+    // The board, queue, permissions and recovery state always come from live reads.
+    fn snapshot_batch(&self) -> Result<(Value, Vec<Value>)> {
+        let mut window = self
+            .activity
+            .lock()
+            .map_err(|_| anyhow!("Activity window unavailable"))?;
+        loop {
+            let cursor = window
+                .newest_first
+                .first()
+                .filter(|_| !window.legacy_server)
+                .and_then(|e| e.get("idempotency_key"));
+            let mut query = json!({"limit":30});
+            if let Some(key) = cursor {
+                query["after_key"] = key.clone();
+            }
             let batch = self.call(
                 "query_batch",
                 json!({
                     "steps": [
                         {"id": "boot", "tool": "bootstrap", "arguments": {"operation": "daily_check", "capabilities": []}},
                         {"id": "queue", "tool": "review_queue", "arguments": {"limit": 50}},
-                        {"id": "events", "tool": "list_events", "arguments": {"limit": 30}}
+                        {"id": "events", "tool": "list_events", "arguments": query}
                     ]
                 }),
-            );
+            )?;
+            let result = batch["data"]["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["id"] == "events")
+                .map(|row| &row["result"]);
+            if batch["ok"] != true {
+                if cursor.is_some() && batch["data"]["failed_step"] == "events" {
+                    match result.and_then(|r| r["error"]["code"].as_str()) {
+                        Some("stale_cursor") => window.newest_first.clear(),
+                        Some("invalid_arguments") => window.legacy_server = true,
+                        _ => bail!(
+                            "{}",
+                            batch["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Activity unavailable")
+                        ),
+                    }
+                    continue;
+                }
+                bail!(
+                    "{}",
+                    batch["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Failed to load workspace")
+                );
+            }
+            let data = &result.context("Missing activity step")?["data"];
+            if cursor.is_some() && data["page"]["next_offset"].is_number() {
+                // More than a window arrived. Re-read the newest page once.
+                window.newest_first.clear();
+                continue;
+            }
+            let rows = data["events"].as_array().context("Missing activity page")?;
+            if cursor.is_some() {
+                window.newest_first.splice(..0, rows.iter().rev().cloned());
+                window.newest_first.truncate(30);
+            } else {
+                window.newest_first.clone_from(rows);
+            }
+            return Ok((batch, window.newest_first.clone()));
+        }
+    }
+
+    pub fn load_snapshot(&self) -> Result<WorkspaceSnapshot> {
+        // Three independent reads; over a tunnel each is a round trip, so send them
+        // together and build the board when the slowest arrives.
+        let (batch, records, remote_health) = std::thread::scope(|scope| {
+            let records = scope.spawn(|| self.load_records());
+            let health = scope.spawn(|| self.remote_health());
+            let batch = self.snapshot_batch();
             let records = records
                 .join()
                 .unwrap_or_else(|_| Err(anyhow!("Reading the pipeline failed")));
             (batch, records, health.join().ok().flatten())
         });
-        let batch = batch?;
-        if batch["ok"] != true {
-            let msg = batch["error"]["message"]
-                .as_str()
-                .unwrap_or("Failed to load workspace");
-            bail!("{msg}");
-        }
+        let (batch, activity) = batch?;
         let boot = batch_step_data(&batch, "boot").unwrap_or(&Value::Null);
         let queue = batch_step_data(&batch, "queue").unwrap_or(&Value::Null);
-        let events_data = batch_step_data(&batch, "events").unwrap_or(&Value::Null);
 
         let settings = &boot["settings"];
         let health = &boot["health"];
@@ -749,13 +827,29 @@ impl WorkspaceClient {
             })
             .unwrap_or_default();
 
+        let saved_runs = health["unfinished_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|run| {
+                let progress = run.get("progress")?;
+                Some(SavedRun {
+                    saved_at: short_time_label(progress["updated_at"].as_str()?),
+                    id: Uuid::parse_str(run["run_id"].as_str()?).ok()?,
+                    operation: run["operation"].as_str()?.replace('_', " "),
+                    completed: progress["completed_count"].as_u64()?,
+                    remaining: progress["remaining_count"].as_u64()?,
+                    waiting: run.get("waiting").is_some(),
+                })
+            })
+            .collect();
         let unfinished_runs = health["unfinished_run_count"].as_u64().unwrap_or(0);
         let unresolved_attempts = health["unresolved_attempt_count"].as_u64().unwrap_or(0);
         let closed_count = archived_cards.len();
 
         let mut recent_activity: Vec<ActivityDigestEntry> = Vec::new();
-        if let Some(arr) = events_data["events"].as_array() {
-            let mut sorted_events: Vec<&Value> = arr.iter().collect();
+        {
+            let mut sorted_events: Vec<&Value> = activity.iter().collect();
             sorted_events.sort_by(|a, b| {
                 let ta = a["at"].as_str().unwrap_or("");
                 let tb = b["at"].as_str().unwrap_or("");
@@ -847,12 +941,13 @@ impl WorkspaceClient {
             suggest_new_track,
             unmatched_track_titles,
             unfinished_runs,
+            saved_runs,
             unresolved_attempts,
-            healthy: unfinished_runs == 0,
+            healthy: true,
             status_note: if unfinished_runs == 0 {
                 format!("Local ledger ({total_records} roles)")
             } else {
-                format!("{unfinished_runs} unfinished run(s) need reconcile")
+                format!("{unfinished_runs} unfinished run(s)")
             },
             remote_label: remote_health.as_ref().and_then(remote_label),
         })
@@ -1347,6 +1442,8 @@ fn human_tool_label(raw: &str) -> &'static str {
         "create_application" => "New role",
         "finish_submission" => "Submission",
         "finish_run" => "Run summary",
+        "checkpoint_run" => "Progress saved",
+        "save_company_research" => "Company research",
         "pause_run" => "Waiting for you",
         "resume_run" => "Your answer",
         "daily_update" => "Daily check",
@@ -1783,6 +1880,42 @@ mod tests {
         assert_eq!(column_to_stage("Applied"), "applied");
         assert_eq!(column_to_stage("Screening"), "screening");
         assert_eq!(column_to_stage("Interviews"), "technical");
+    }
+
+    #[test]
+    fn saved_work_and_incremental_activity_survive_refreshes_and_cursor_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        job_harness_core::workspace::initialize(root).unwrap();
+        let client = WorkspaceClient::new(WorkspaceTarget::Local(root.to_path_buf()));
+        let started=client.call("start_run",json!({"operation":"discover","scope":{},"user_request":"Synthetic discovery","idempotency_key":"first"})).unwrap();
+        let run = started["data"]["run_id"].as_str().unwrap();
+        assert_eq!(client.snapshot_batch().unwrap().1.len(), 1);
+        let saved=client.call("checkpoint_run",json!({"run_id":run,"expected_revision":0,"idempotency_key":"second","checkpoint":{"completed":["a"],"remaining":["b","c"],"cursors":[],"evidence":[]}})).unwrap();
+        assert_eq!(saved["ok"], true, "{saved}");
+        let snapshot = client.clone().load_snapshot().unwrap();
+        assert!(snapshot.healthy);
+        assert_eq!(snapshot.saved_runs[0].id.to_string(), run);
+        assert_eq!(snapshot.saved_runs[0].remaining, 2);
+        let (batch, events) = client.snapshot_batch().unwrap();
+        assert_eq!(
+            batch_step_data(&batch, "events").unwrap()["events"],
+            json!([])
+        );
+        assert_eq!(events[0]["idempotency_key"], "second");
+        assert_eq!(events.len(), 2);
+        client.activity.lock().unwrap().newest_first[0]["idempotency_key"] = json!("gone");
+        assert_eq!(client.snapshot_batch().unwrap().1, events);
+        let engine = Engine::open(root).unwrap();
+        for i in 0..31 {
+            engine
+                .record_external("fixture", &format!("extra-{i}"), &json!({}), &json!({}))
+                .unwrap();
+        }
+        let recent = client.snapshot_batch().unwrap().1;
+        assert_eq!(recent.len(), 30);
+        assert_eq!(recent[0]["idempotency_key"], "extra-30");
+        assert_eq!(recent[29]["idempotency_key"], "extra-1");
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Resume saved work.** Agents can save work lists, evidence and source cursors with `checkpoint_run`. In Notifications & Activity, **Resume in Chat** asks your agent to check the latest ledger and continue local work. Questions and uncertain submissions still need resolution.
+- **Screen a page of vacancies.** `screen_vacancies` checks up to 100 listings against filters and existing records. Unknown terms stay visible. Reuse sourced observations across briefs with `get_company_research` and `save_company_research`.
+- **Recent activity loads incrementally.** SQLite pages the event log, and the desktop requests only newer events on refresh. Coordinator writes now sync the transaction log before returning a submission permit.
+
 - **A run can wait for you:** `pause_run` parks an apply run on a question only you can answer, such as a required form choice. Its reservation stays, nothing can be submitted, and `bootstrap` puts the question first in the next session. `resume_run` records your answer and the same run carries on, so a question no longer costs a rerun.
 - **Builds say which commit they are:** `jh --version` and `jh serve`'s health print the commit, such as `0.7.0 (23f0e3d)`. When a `jh serve` older than its client rejects a tool, the error names both builds and says to update the server, instead of a bare `unknown_tool`. `get_run` shows a run's answered `decisions`, and `finish_run` says evidence may be `[]`.
 
