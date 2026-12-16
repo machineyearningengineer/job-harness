@@ -58,7 +58,7 @@ pub(crate) struct Browser {
     /// Start dedicated local Chrome with system passkeys (serve or duplex).
     #[arg(long)]
     passkeys: bool,
-    /// Open the matching viewer on the first pause (watch only).
+    /// Open the matching viewer on each pause and keep watching (watch only).
     #[arg(long)]
     open: bool,
     /// Print a private viewer file for an embedded host (view only).
@@ -172,21 +172,31 @@ impl Browser {
             return mcp(cmd);
         }
         if self.action == Action::Watch {
+            let open = std::mem::take(&mut self.open);
+            self.action = Action::View;
+            let mut viewer: Option<std::process::Child> = None;
             let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
             let mut input = child.stdin.take().unwrap();
             let result = watch(
                 BufReader::new(child.stdout.take().unwrap()),
                 &mut input,
-                self.open,
-                notify,
+                |message| {
+                    notify(message);
+                    // One viewer at a time; a pause after it closes opens a new one.
+                    let showing = viewer
+                        .as_mut()
+                        .is_some_and(|v| matches!(v.try_wait(), Ok(None)));
+                    if open && !showing {
+                        viewer = self
+                            .command()
+                            .ok()
+                            .and_then(|mut view| view.arg("--exit-on-close").spawn().ok());
+                    }
+                },
             );
             drop(input);
             child.wait()?;
-            result?;
-            self.open = false;
-            self.action = Action::View;
-            cmd = self.command()?;
-            cmd.arg("--exit-on-close");
+            return result;
         }
         #[cfg(unix)]
         {
@@ -277,7 +287,6 @@ fn filter(
 fn watch(
     reader: impl BufRead,
     input: &mut impl Write,
-    open: bool,
     mut alert: impl FnMut(&str),
 ) -> anyhow::Result<()> {
     writeln!(
@@ -320,9 +329,6 @@ fn watch(
                 _ if data["reason"] == "disconnect" => "Controller disconnected",
                 _ => "Browser paused for review",
             });
-            if open {
-                return Ok(());
-            }
         }
         paused = next;
     }
@@ -467,7 +473,7 @@ mod tests {
         let lines=[json!({"method":"notifications/events/active"}).to_string(),json!({"id":2,"result":{"content":[{"text":"{\"mode\":\"paused\",\"purpose\":\"question\"}"}]}}).to_string(),event(json!({"mode":"paused"})),event(json!({"mode":"agent"})),event(json!({"mode":"paused","purpose":"private"}))].join("\n");
         let mut messages = vec![];
         assert!(
-            watch(lines.as_bytes(), &mut Vec::new(), false, |s| messages
+            watch(lines.as_bytes(), &mut Vec::new(), |s| messages
                 .push(s.to_owned()))
             .is_err()
         );
