@@ -110,8 +110,9 @@ agent supports those methods. Never replay a prompt to find out if it finished.
 
 A client that keeps its chat across a dropped connection can take a running
 turn back without restarting it. Each event carries its host seq in
-`_meta["org.job-harness/acp-seq"]`, and each opened session its seq so far and
-the host's run in `_meta["org.job-harness/acp-boot"]`. After reconnecting, send `session/resume`
+`_meta["org.job-harness/acp-seq"]` and the host's run in
+`_meta["org.job-harness/acp-boot"]`; each opened session carries both as well.
+A new boot means a new host, with its seq counted from 1 again. After reconnecting, send `session/resume`
 with `_meta["org.job-harness/acp-reattach"] = {"tag","boot","after","seen","prompt"}`:
 the session's tag and boot, the last seq seen before the open prompt was sent,
 the last seq seen at all, and that prompt's request ID (or null). The agent is not
@@ -224,7 +225,7 @@ curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/job-harness
 
 Nothing running is interrupted:
 
-- The agent host notices its binary was replaced. Once no turn is running it refuses new work for a moment, stops with status 75, and systemd starts the new build. Connected chats (`jh acp`) wait up to a minute for it and carry on: each session reopens with the same directory and MCP servers, without its history sent again.
+- The agent host notices its binary was replaced. Once no turn is running it refuses new work for a moment, stops with status 75, and systemd starts the new build. Connected chats (`jh acp`) wait up to a minute for it and carry on: each session reopens with the same directory and MCP servers, without its history sent again. A host can also hang up on a chat that reads too slowly; `jh acp` then attaches to the same host again, without repeating an event, and its open prompt still gets its answer.
 - A ledger call made while `jh serve` restarts waits up to 30 seconds for it.
 
 Pin a version with `JOB_HARNESS_VERSION=v0.6.0` before `sh`. If the ledger and binary disagree on format, every command says which version the ledger needs; nothing is converted automatically.
