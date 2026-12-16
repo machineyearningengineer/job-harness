@@ -996,3 +996,52 @@ fn captcha_is_set_aside_and_the_run_applies_to_the_next_role() {
         "{cleared}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn watch_open_shows_each_pause_and_keeps_watching() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let views = temp.path().join("views");
+    let event = |mode: &str| {
+        format!(
+            r#"{{"method":"notifications/events/event","params":{{"name":"browser.control","data":{{"mode":"{mode}","purpose":"authentication"}}}}}}"#
+        )
+    };
+    // A stand-in Relay: mcp pauses twice, resumes between, then disconnects; view logs its arguments.
+    std::fs::write(
+        bin.join("browser-relay"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = view ]; then echo \"$@\" >> '{}'; exit 0; fi\nread -r line\nfor e in '{}' '{}' '{}'; do echo \"$e\"; sleep 0.3; done\n",
+            views.display(),
+            event("paused"),
+            event("agent"),
+            event("paused"),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("browser-relay"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(env!("CARGO_BIN_EXE_job-harness"))
+        .args(["browser", "watch", "--run-id", "t", "--open"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "watch ends only on disconnect");
+    assert_eq!(stdout.matches("Sign-in requested").count(), 2, "{stdout}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let views = std::fs::read_to_string(views).unwrap();
+    assert_eq!(views.lines().count(), 2, "{views}");
+    assert!(
+        views
+            .lines()
+            .all(|l| l.starts_with("view --session ") && l.ends_with("--exit-on-close"))
+    );
+}

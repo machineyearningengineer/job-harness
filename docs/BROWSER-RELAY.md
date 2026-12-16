@@ -24,7 +24,7 @@ jh browser mcp --application applications/example.md  # agent's stdio command
 jh browser watch --application applications/example.md --ssh user@host --open
 ```
 
-Omit `--ssh` locally. Use `--identity PATH` with SSH when needed. Watch subscribes to MCP Events, checks for an existing pause and prints an alert. macOS and Linux also attempt a desktop notification. With `--open` it switches to the matching viewer on the first pause. Restart watch after closing that viewer. Without it, watch keeps listening. Use `jh browser view` to connect directly.
+Omit `--ssh` locally. Use `--identity PATH` with SSH when needed. Watch subscribes to MCP Events, checks for an existing pause and prints an alert. macOS and Linux also attempt a desktop notification. With `--open` it also opens the matching viewer on each pause, one at a time, and keeps listening. It exits only when the session disconnects, so run it under a service manager that restarts it. Use `jh browser view` to connect directly.
 
 Inspect, use the current epoch and one-use ticket, then call `browser_handoff` with the epoch and a purpose of `authentication` or `question`. No private text belongs in a notification. The agent can keep preparing other roles in the same run while this browser waits. Use independent sessions within the concurrency limit. Only use `wait: true` for blocking handback or a dedicated approval client.
 
