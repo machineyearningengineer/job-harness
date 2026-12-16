@@ -398,6 +398,8 @@ fn compound_preparation_replays_and_begin_is_one_shot() {
         call(&h, "begin_submission", args.clone())["ready_for_single_submit"],
         true
     );
+    drop(h);
+    let h = Engine::open(dir.path()).unwrap();
     assert_eq!(
         call(&h, "begin_submission", args)["ready_for_single_submit"],
         false
@@ -2576,4 +2578,211 @@ fn changed_workflow_defaults_keep_their_old_values() {
         "42996c2f9b8c0e53ab29667947bb13ee29fef45417826fb54ff516661d720d98",
         "add the replaced values to resources/workflows-past.json"
     );
+}
+
+#[test]
+fn checkpoint_survives_restart_and_never_overrides_live_attempts() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 2);
+    let snapshot = json!({"completed":["one"],"remaining":["two"],"cursors":[{"source":"employer","cursor":"page2"}],"evidence":["applications/acme-engineer-123.md"]});
+    let args =
+        json!({"run_id":run,"expected_revision":0,"checkpoint":snapshot,"idempotency_key":"cp"});
+    let saved = call(&h, "checkpoint_run", args.clone());
+    drop(h);
+    let h = Engine::open(dir.path()).unwrap();
+    assert_eq!(saved, call(&h, "checkpoint_run", args.clone()));
+    let boot = h.call("bootstrap", &json!({"operation":"apply"}));
+    assert_eq!(
+        boot["data"]["health"]["unfinished_runs"][0]["progress"]["remaining_count"],
+        1
+    );
+    assert!(
+        boot["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["tool"] == "get_run" && step["arguments"]["run_id"] == run)
+    );
+    let read = || call(&h, "get_run", json!({"run_id":run}));
+    assert_eq!(read()["checkpoint"], snapshot);
+    assert_eq!(read()["resume_state"], "continue");
+    let mut next = args;
+    next["idempotency_key"] = json!("cp2");
+    assert_eq!(
+        h.call("checkpoint_run", &next)["error"]["code"],
+        "stale_checkpoint"
+    );
+    next["expected_revision"] = json!(1);
+    next["checkpoint"]["remaining"] = json!(["one"]);
+    assert_eq!(
+        h.call("checkpoint_run", &next)["error"]["code"],
+        "invalid_arguments"
+    );
+    next["checkpoint"]["remaining"] = json!([]);
+    call(
+        &h,
+        "pause_run",
+        json!({"run_id":run,"question":"Which role?","context":"Two open roles","idempotency_key":"pause"}),
+    );
+    assert_eq!(read()["resume_state"], "waiting");
+    assert_eq!(
+        h.call("checkpoint_run", &next)["error"]["code"],
+        "invalid_state"
+    );
+    call(
+        &h,
+        "resume_run",
+        json!({"run_id":run,"answer":"The first","idempotency_key":"answer"}),
+    );
+    let packet = prepare(&h, &run, "prepare");
+    call(
+        &h,
+        "begin_submission",
+        json!({"attempt_id":packet["attempt_id"],"idempotency_key":"begin"}),
+    );
+    assert_eq!(call(&h, "checkpoint_run", next)["progress"]["revision"], 2);
+    assert_eq!(read()["resume_state"], "reconcile");
+    assert_eq!(read()["attempts"][0]["status"], "submitting");
+}
+
+#[test]
+fn event_pages_filter_before_paging_and_advance_across_new_commits() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 1);
+    let mut state = h.load_state().unwrap();
+    for i in 1..=10000 {
+        let mut event = json!({"tool":"fixture","idempotency_key":format!("k{i}"),"at":domain::now(),"request_sha256":"fixture","result":{}});
+        if i % 2 == 0 {
+            event["run_id"] = json!(run);
+        }
+        state["events"].as_array_mut().unwrap().push(event);
+    }
+    crate::state::save(dir.path(), &state).unwrap();
+    let list = |args| call(&h, "list_events", args);
+    let page = list(json!({"run_id":run,"limit":2,"offset":1}));
+    assert_eq!(page["page"]["total"], 5001); // start_run carries result.run_id
+    assert_eq!(page["events"][0]["idempotency_key"], "k9998");
+    assert_eq!(page["page"]["next_offset"], 3);
+    assert_eq!(
+        list(json!({"idempotency_key":"k4","run_id":run}))["page"]["total"],
+        1
+    );
+    assert_eq!(
+        list(json!({"idempotency_key":"k3","run_id":run}))["page"]["total"],
+        0
+    );
+    let delta = list(json!({"after_key":"k9998","limit":1}));
+    assert_eq!(delta["events"][0]["idempotency_key"], "k9999");
+    h.record_external("fixture", "new", &json!({}), &json!({}))
+        .unwrap();
+    let delta = list(json!({"after_key":"k9999"}));
+    assert_eq!(delta["events"][0]["idempotency_key"], "k10000");
+    assert_eq!(delta["events"][1]["idempotency_key"], "new");
+    assert_eq!(list(json!({"after_key":"new"}))["events"], json!([]));
+    assert_eq!(
+        h.call("list_events", &json!({"after_key":"missing"}))["error"]["code"],
+        "stale_cursor"
+    );
+}
+
+#[test]
+fn screening_applies_packet_filters_and_keeps_uncertainty_visible() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    write_settings(
+        &h,
+        json!({"discovery":{"avoid_list":["Avoid"],"min_base_salary":50000,"currency":"GBP","allowed_locations":["London"],"allowed_work_arrangements":["remote"],"max_office_days_per_week":1,"exclude_ats":["workday"]}}),
+    );
+    let listing = |id: &str| json!({"id":id,"company":"Other","vacancy_url":format!("https://example.invalid/{id}"),"posting_id":id,"job":{"salary":"unknown","location":"London","work_arrangement":"remote","office_days_per_week":0}});
+    let mut rows: Vec<_> = [
+        "ok", "alias", "same", "low", "avoid", "saved", "office", "city", "ats", "another",
+        "hourly",
+    ]
+    .into_iter()
+    .map(listing)
+    .collect();
+    rows[1]["vacancy_url"] = json!("https://example.invalid/ok?utm_source=board");
+    rows[2]["posting_id"] = json!("OK");
+    rows[3]["job"]["salary"] = json!({"max":40000,"currency":"GBP","period":"year"});
+    rows[4]["company"] = json!("Avoid Ltd");
+    rows[5]["vacancy_url"] = json!("https://jobs.example.com/acme/123");
+    rows[6]["job"]["office_days_per_week"] = json!(3);
+    rows[7]["job"]["location"] = json!("Londonderry");
+    rows[8]["vacancy_url"] = json!("https://jobs.workday.example.invalid/123");
+    rows[9]["company"] = json!("Acme");
+    rows[10]["job"]["salary"] = json!({"max":40,"currency":"GBP","period":"hour"});
+    let result = call(&h, "screen_vacancies", json!({"listings":rows}));
+    assert_eq!(
+        result["counts"],
+        json!({"shortlisted":3,"existing":1,"duplicate":2,"filtered":5,"blocked":0}),
+        "{result}"
+    );
+    assert_eq!(result["shortlist"][0]["unchecked"], json!(["salary"]));
+    assert_eq!(result["shortlist"][1]["company_matches"], 1);
+    assert_eq!(result["shortlist"][2]["unchecked"], json!(["salary"]));
+    assert!(
+        h.load_state().unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let invalid = json!({"listings":[listing("one"),listing("one")]});
+    assert_eq!(
+        h.call("screen_vacancies", &invalid)["error"]["code"],
+        "invalid_arguments"
+    );
+    write_settings(&h, json!({"permissions":{"auto_apply_portal":true}}));
+    let run = start(&h, 1);
+    prepare(&h, &run, "prep");
+    assert_eq!(
+        call(&h, "screen_vacancies", json!({"listings":[rows[9]]}))["counts"]["blocked"],
+        1
+    );
+}
+
+#[test]
+fn company_research_is_sourced_dated_and_guarded_against_lost_updates() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 1);
+    let query = json!({"company":"ACME","company_site":"https://acme.example.invalid/about"});
+    let read = |engine: &Engine| call(engine, "get_company_research", query.clone());
+    assert!(read(&h)["sha256"].is_null());
+    let mut args = json!({"run_id":run,"company":"Acme","company_site":"https://acme.example.invalid","expected_sha256":null,"idempotency_key":"research",
+        "facts":[{"topic":"Product","text":"Example product","source":"https://acme.example.invalid/about","kind":"official","observed_on":"2001-01-01"},
+                 {"topic":"Interview","text":"Example discussion","source":"applications/acme-engineer-123.md","kind":"interview","observed_on":h.today().unwrap()}]});
+    let saved = call(&h, "save_company_research", args.clone());
+    drop(h);
+    let h = Engine::open(dir.path()).unwrap();
+    assert_eq!(saved, call(&h, "save_company_research", args.clone()));
+    let current = read(&h);
+    assert_eq!(saved["sha256"], current["sha256"]);
+    assert_eq!(current["facts"][0]["stale"], true);
+    assert_eq!(current["facts"][1]["stale"], false);
+    let mut other = query.clone();
+    other["company_site"] = json!("https://other.example.invalid");
+    assert_eq!(call(&h, "get_company_research", other)["facts"], json!([]));
+    args["idempotency_key"] = json!("revision");
+    assert_eq!(
+        h.call("save_company_research", &args)["error"]["code"],
+        "stale_research"
+    );
+    args["expected_sha256"] = saved["sha256"].clone();
+    args["facts"][0]["observed_on"] = json!("2999-01-01");
+    assert_eq!(
+        h.call("save_company_research", &args)["error"]["code"],
+        "invalid_arguments"
+    );
+    args["facts"][0]["observed_on"] = json!(h.today().unwrap());
+    args["facts"][0]["source"] = json!("applications/absent.md");
+    assert_eq!(h.call("save_company_research", &args)["ok"], false);
+    args["facts"][0]["source"] = json!("https://acme.example.invalid/product");
+    call(&h, "save_company_research", args);
+    fs::remove_file(dir.path().join("applications/acme-engineer-123.md")).unwrap();
+    let updated = read(&h);
+    assert_eq!(updated["facts"][0]["stale"], false);
+    assert_eq!(updated["facts"][1]["stale"], true);
+    assert!(h.journal_path("context/companies/other.json").is_err());
 }

@@ -9383,6 +9383,46 @@ impl JobHarnessApp {
             )
     }
 
+    fn render_saved_runs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme::hairline())
+            .child(div().text_xs().text_color(theme::text_muted()).child("Saved progress"))
+            .children(self.snapshot.saved_runs.iter().map(|run| {
+                let id = run.id;
+                let action = if run.waiting { "Review question" } else { "Resume in Chat" };
+                let title = format!("{} · {} done · {} left", run.operation, run.completed, run.remaining);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme::text_primary()).child(title))
+                    .child(div().text_xs().text_color(theme::text_muted()).child(run.saved_at.clone()))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("checkpoint-{id}")))
+                            .text_xs()
+                            .text_color(theme::lavender())
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.right_drawer = RightDrawer::Closed;
+                                let prompt = format!(
+                                    "Read get_run for {id} and check its live state. \
+                                     Resume remaining local work within its saved scope only if still running and free to continue. \
+                                     Ask me any pending question. Stop for reconciliation on begun or uncertain actions. \
+                                     Do not submit, send, archive or book anything."
+                                );
+                                this.submit_prompt(prompt, false, cx);
+                            }))
+                            .child(format!("{action} →")),
+                    )
+            }))
+    }
+
     fn render_right_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.right_drawer {
             RightDrawer::Closed => None,
@@ -11366,6 +11406,9 @@ impl JobHarnessApp {
                                         }),
                                 ),
                         )
+                        .when(!self.snapshot.saved_runs.is_empty(), |panel| {
+                            panel.child(self.render_saved_runs(cx))
+                        })
                         // Section 2: Persisted Agent Digests & Ledger Event Replay Feed
                         .child(
                             div()

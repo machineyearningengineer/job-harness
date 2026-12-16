@@ -96,9 +96,12 @@ fn open_connection(path: &Path) -> Result<Connection> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
+    // A commit can grant permission for a single irreversible host action.
+    // Sync the WAL before returning, including when another connection keeps it open.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS meta (
@@ -135,6 +138,8 @@ fn open_connection(path: &Path) -> Result<Connection> {
          );
          CREATE INDEX IF NOT EXISTS idx_events_idempotency ON events(idempotency_key);
          CREATE INDEX IF NOT EXISTS idx_events_tool ON events(tool);
+         CREATE INDEX IF NOT EXISTS idx_events_run ON events(json_extract(payload,'$.run_id'));
+         CREATE INDEX IF NOT EXISTS idx_events_result_run ON events(json_extract(payload,'$.result.run_id'));
          CREATE TABLE IF NOT EXISTS pending_changes (
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
              path TEXT NOT NULL UNIQUE,
@@ -242,15 +247,7 @@ fn parse_owned(root: &Path, mut value: Value) -> Result<Value> {
         SubmissionStatus::parse(&attempt["status"])?;
     }
     for event in value["events"].as_array().unwrap() {
-        let row = event.as_object().ok_or_else(invalid)?;
-        for key in ["idempotency_key", "request_sha256", "tool", "at"] {
-            if !row.get(key).is_some_and(Value::is_string) {
-                return Err(invalid());
-            }
-        }
-        if !row.get("result").is_some_and(Value::is_object) {
-            return Err(invalid());
-        }
+        validate_event(event)?;
     }
     crate::engine::validate_daily_events(&value)
         .map_err(|error| Error::new("invalid_state", error.to_string()))?;
@@ -292,7 +289,16 @@ pub fn journal_path(root: &Path, relative: &str) -> Result<PathBuf> {
         &[".md", ".json"],
     )?;
     storage::reject_symlink_ancestors(&path)?;
-    if relative.starts_with("context/intake/") {
+    let research = relative
+        .strip_prefix("context/companies/")
+        .and_then(|name| name.strip_suffix(".json"))
+        .is_some_and(|key| {
+            key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        });
+    if research || relative.starts_with("context/intake/") {
         return Ok(path);
     }
     if path.parent() != Some(root.canonicalize()?.join("applications").as_path())
@@ -300,10 +306,101 @@ pub fn journal_path(root: &Path, relative: &str) -> Result<PathBuf> {
     {
         return Err(Error::new(
             "path_denied",
-            "Journal paths must be canonical vacancy records or explicit intake data",
+            "Journal paths must be canonical vacancy records, company research or explicit intake data",
         ));
     }
     Ok(path)
+}
+
+fn validate_event(event: &Value) -> Result<()> {
+    if !["idempotency_key", "request_sha256", "tool", "at"]
+        .iter()
+        .all(|key| event[*key].is_string())
+        || !event["result"].is_object()
+    {
+        return Err(Error::new("invalid_state", "Malformed coordinator event"));
+    }
+    Ok(())
+}
+
+/// Called under the shared workspace lock after header, lifecycle and journal
+/// validation. Never use a partial history for mutation or permit checks.
+pub(crate) fn event_page(
+    root: &Path,
+    key: Option<&str>,
+    run: Option<&str>,
+    after: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let stale = || Error::new("stale_cursor", "Event cursor is absent from this history");
+    let path = db_path(root)?;
+    if !path.is_file() {
+        if after.is_some() {
+            return Err(stale());
+        }
+        return Ok(json!({"events":[],"total_matches":0}));
+    }
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sqlite_err)?;
+    let mut predicates = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(key) = key {
+        predicates.push("idempotency_key = ?");
+        values.push(key.to_owned().into());
+    }
+    if let Some(run) = run {
+        predicates.push(
+            "(json_extract(payload,'$.run_id') = ? OR json_extract(payload,'$.result.run_id') = ?)",
+        );
+        values.extend([run.to_owned().into(), run.to_owned().into()]);
+    }
+    if let Some(cursor) = after {
+        let seq: i64 = conn
+            .query_row(
+                "SELECT seq FROM events WHERE idempotency_key = ? ORDER BY seq LIMIT 1",
+                [cursor],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(stale)?;
+        predicates.push("seq > ?");
+        values.push(seq.into());
+    }
+    let filter = if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", predicates.join(" AND "))
+    };
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT count(*) FROM events{filter}"),
+            rusqlite::params_from_iter(&values),
+            |row| row.get(0),
+        )
+        .map_err(sqlite_err)?;
+    let order = if after.is_some() { "ASC" } else { "DESC" };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT payload FROM events{filter} ORDER BY seq {order} LIMIT ? OFFSET ?"
+        ))
+        .map_err(sqlite_err)?;
+    values.push((limit as i64).into());
+    values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(&values), |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(sqlite_err)?;
+    let mut events = Vec::new();
+    for row in rows {
+        let event: Value = serde_json::from_str(&row.map_err(sqlite_err)?)
+            .map_err(|_| Error::new("invalid_state", "Malformed event payload"))?;
+        validate_event(&event)?;
+        events.push(event);
+    }
+    Ok(json!({"events":events,"total_matches":total}))
 }
 
 pub fn load(root: &Path) -> Result<Value> {
@@ -633,6 +730,24 @@ pub fn save(root: &Path, value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn each_coordinator_connection_syncs_commits_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path()).unwrap();
+        let path = db_path(dir.path()).unwrap();
+        let reader = open_connection(&path).unwrap();
+        let writer = open_connection(&path).unwrap();
+        for conn in [reader, writer] {
+            let mode: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, 2);
+            let full: bool = conn
+                .query_row("PRAGMA fullfsync", [], |r| r.get(0))
+                .unwrap();
+            assert!(full);
+        }
+    }
     #[test]
     fn reads_touch_only_files_a_watcher_ignores() {
         let dir = tempfile::tempdir().unwrap();

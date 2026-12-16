@@ -22,6 +22,7 @@ mod daily;
 pub use daily::{pending_mail_actions, validate_daily_events};
 mod query;
 mod recovery;
+mod research;
 mod runs;
 mod submission;
 mod tracking;
@@ -209,7 +210,7 @@ impl Engine {
             )
         })?;
         let _guard = storage::WorkspaceLock::acquire(&self.root, !readonly)?;
-        let mut state = if readonly && tool != "list_events" {
+        let mut state = if readonly {
             crate::state::load_for_read(&self.root)?
         } else {
             self.load_state()?
@@ -485,6 +486,9 @@ impl Engine {
             "context_pack" => self.context_pack(args),
             "workflow_check" => crate::workflow::check(&self.root, args),
             "preview_packet" => self.preview_packet(args, state),
+            "get_company_research" => self.get_company_research(args),
+            "save_company_research" => self.save_company_research(args, state, changes),
+            "screen_vacancies" => self.screen_vacancies(args, state),
             "check_duplicate" => self.duplicate(
                 state,
                 s(args, "company")?,
@@ -494,8 +498,16 @@ impl Engine {
             ),
             "start_run" => self.start_run(args, state),
             "get_run" => self.get_run(args, state),
-            "list_events" => self.events(args, state),
+            "list_events" => crate::state::event_page(
+                &self.root,
+                args["idempotency_key"].as_str(),
+                args["run_id"].as_str(),
+                args["after_key"].as_str(),
+                n(args, "offset", 0),
+                n(args, "limit", 10),
+            ),
             "finish_run" => self.finish_run(args, state),
+            "checkpoint_run" => self.checkpoint_run(args, state),
             "pause_run" => self.pause_run(args, state),
             "resume_run" => self.resume_run(args, state),
             "record_event" | "update_application" => self.record_event(tool, args, state, changes),
@@ -648,9 +660,11 @@ impl Engine {
                     .map(domain::attempt)
                     .collect();
                 let (rows, page) = domain::page(&rows, offset, limit);
-                Ok(
-                    json!({"run":domain::run(&raw["run"]),"attempts":rows,"page":page,"archive_actions":raw["archive_actions"]}),
-                )
+                let mut data = json!({"run":domain::run(&raw["run"]),"attempts":rows,"page":page,"archive_actions":raw["archive_actions"],"resume_state":raw["resume_state"]});
+                if let Some(checkpoint) = raw["run"].get("checkpoint") {
+                    data["checkpoint"] = checkpoint.clone();
+                }
+                Ok(data)
             }
             "list_events" => {
                 let events:Vec<_>=raw["events"].as_array().unwrap().iter().map(|e|{let mut event=json!({"idempotency_key":e["idempotency_key"],"tool":e["tool"],"at":e["at"]});if let Some(v)=e.get("run_id"){event["run_id"]=v.clone();}
@@ -658,7 +672,7 @@ if let Some(v)=e["result"].get("summary"){event["summary"]=v.clone();}
 if let Some(v)=e["result"].get("record"){event["record_path"]=v.clone();}event}).collect();
                 let total = raw["total_matches"].as_u64().unwrap_or(0) as usize;
                 Ok(
-                    json!({"events":events,"page":{"total":total,"offset":offset,"limit":limit,"next_offset":if offset+limit<total{Some(offset+limit)}else{None}}}),
+                    json!({"events":events,"page":{"total":total,"offset":offset,"limit":limit,"next_offset":if offset.saturating_add(limit)<total{Some(offset+limit)}else{None}}}),
                 )
             }
             "reconcile_tracker" => {
@@ -892,6 +906,9 @@ fn recovery(code: &str) -> &'static str {
         "missing_resource" => {
             "Configure or create the missing ledger file; do not substitute another identity."
         }
+        "stale_cursor" => "Refresh the newest event page before resuming incremental reads.",
+        "stale_research" => "Read get_company_research again and merge changes before saving.",
+        "stale_checkpoint" => "Read get_run, reconcile the work list and use its current revision.",
         "pending_recovery" => "Call rebuild_pipeline to finish the interrupted local update.",
         "recovery_conflict" => {
             "Inspect pending and current records; preserve both and reconcile deliberately."
