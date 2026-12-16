@@ -6773,7 +6773,7 @@
     }
   },
   "prepare_application": {
-    "description": "Freeze and reserve one application with one call. Does not begin or submit; begin_submission remains a separate one-shot boundary.",
+    "description": "Freeze and reserve one application with one call. Does not begin or submit; begin_submission remains a separate one-shot boundary. Where the jobs browser runs on this host, upload_file is the frozen CV in its upload folder.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -7167,6 +7167,9 @@
                     "answer_source_sha256"
                   ],
                   "additionalProperties": false
+                },
+                "upload_file": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -11023,7 +11026,7 @@
     }
   },
   "workflow_check": {
-    "description": "Check 1\u201320 typed host observations using the inline child schemas: scan coverage, canonical mail identity and latest requests, scoped dated answers, and form readback/upload evidence. No mail action, submission or canonical changes.",
+    "description": "Check 1–20 typed host observations using the inline child schemas: scan coverage, canonical mail identity and latest requests, scoped dated answers, and form readback/upload evidence. No mail action, submission or canonical changes.",
     "inputSchema": {
       "type": "object",
       "properties": {

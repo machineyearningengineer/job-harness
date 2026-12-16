@@ -15,6 +15,18 @@ fn user_settings_base() -> Option<PathBuf> {
     }
     std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config"))
 }
+/// The jobs browser's upload folder. `jh browser serve` reads it and `jh mcp` on the same
+/// host copies each prepared packet's frozen CV into it.
+pub fn uploads_dir() -> Option<PathBuf> {
+    if let Some(development) = super::development::current() {
+        return Some(development.uploads);
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .map(|base| base.join("job-harness/approved-uploads"))
+}
 pub fn settings_path() -> anyhow::Result<PathBuf> {
     if let Some(development) = super::development::current() {
         return Ok(development.settings);
@@ -211,6 +223,7 @@ mod tests {
         let development = super::super::development::Development {
             workspace: root.path().join("development/workspace"),
             settings: root.path().join("development/host-settings/settings.json"),
+            uploads: root.path().join("development/uploads"),
         };
         assert_eq!(
             development_selection(&development).unwrap(),
@@ -225,6 +238,7 @@ mod tests {
         let development = super::super::development::Development {
             workspace: root.path().join("development/workspace"),
             settings: root.path().join("development-settings.json"),
+            uploads: root.path().join("development/uploads"),
         };
         fs::write(
             &development.settings,

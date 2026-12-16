@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Development {
     pub workspace: PathBuf,
     pub settings: PathBuf,
+    pub uploads: PathBuf,
 }
 
 fn for_executable(executable: &Path, source: &Path, profile: &Path) -> Option<Development> {
@@ -20,6 +21,7 @@ fn for_source(source: &Path) -> Option<Development> {
     Some(Development {
         workspace: directory.join("workspace"),
         settings: directory.join("host-settings/job-harness/settings.json"),
+        uploads: directory.join("uploads"),
     })
 }
 

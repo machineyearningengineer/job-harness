@@ -523,6 +523,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
                     tool_profile.name(),
                     &Value::Object(contracts::specs().clone()),
                     deny_external_actions,
+                    host::uploads_dir(),
                 )
                 .await?;
                 Ok(None)
@@ -747,6 +748,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
                 tool_profile.name(),
                 &Value::Object(contracts::specs().clone()),
                 deny_external_actions,
+                host::uploads_dir(),
             )
             .await?;
             return Ok(None);

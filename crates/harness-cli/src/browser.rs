@@ -69,7 +69,8 @@ pub(crate) struct Browser {
     ssh: Option<String>,
     #[arg(long, requires = "ssh")]
     identity: Option<PathBuf>,
-    /// Explicit directory of files available for upload, on the browser host.
+    /// Directory of files available for upload, on the browser host. Default: the folder
+    /// `jh mcp` copies prepared CVs into.
     #[arg(long)]
     uploads: Option<PathBuf>,
 }
@@ -155,6 +156,17 @@ impl Browser {
         Ok(cmd)
     }
     pub fn run(mut self) -> anyhow::Result<()> {
+        if self.action == Action::Serve && self.uploads.is_none() {
+            self.uploads = crate::host::uploads_dir();
+            if let Some(dir) = &self.uploads {
+                std::fs::create_dir_all(dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+        }
         let mut cmd = self.command()?;
         if self.action == Action::Watch {
             let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
