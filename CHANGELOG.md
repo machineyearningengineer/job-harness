@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 — Apply runs that don't stall
 
+- **CAPTCHAs never block a run:** a verification check no longer pauses the shared browser. The agent sets the role aside (`update_application` with `blocked: captcha` and `blocked_url`), its reservation is freed, and it waits in `review_queue` for you.
+- **Pick the browser a host's agents use:** `jh browser mcp --browser NAME` connects to a named browser, such as Chrome on your Mac (`mac-chrome`). `jh browser pin --browser NAME` makes it the default for that host's agents. An unreachable pinned browser is an error, never a silent fallback to `jobs`.
+- **The jobs browser is a service:** `jh service install-browser [--uploads DIR]` installs and enables `job-harness-browser.service`. Each packet's frozen CV is copied into the browser's upload folder, so the agent uploads exactly the file it froze.
+- **Handoffs reach you:** application sessions are linked to Browser Relay and notify on a control handoff. `jh browser watch --open` keeps watching after the first pause and opens the viewer on each one.
+- **Agents can ask you questions:** an agent's question (for example Claude's AskUserQuestion) reaches the Job Harness chat as a form, and `pause_run`/`resume_run` let a run wait for your answer instead of rerunning.
+- **Hosts update themselves:** the agent host switches to a new build once idle and chats reconnect to it. A chat that reads slowly keeps its turn, and a new `jh acp` can take over a turn its dropped client left open. Idle agent sessions are closed so their MCP servers are freed.
+- **Mail in pages:** the mail skills use `mail.search`, `mail.read`, `mail.modify` and `mail.send`, read in full only mail that changes a record, and change a page in one batch.
+- **Smaller, clearer agent calls:** `bootstrap` returns the count of unresolved attempts instead of the rows, `read_record` says to batch with `query_batch`, refusals name the exact scope flag that lets an apply run submit, and invalid tool calls say how to fix them.
+- **Workflow files hold only overrides:** setup writes an empty override file, so later default changes reach existing workspaces.
 - **Resume saved work.** Agents can save work lists, evidence and source cursors with `checkpoint_run`. In Notifications & Activity, **Resume in Chat** asks your agent to check the latest ledger and continue local work. Questions and uncertain submissions still need resolution.
 - **Screen a page of vacancies.** `screen_vacancies` checks up to 100 listings against filters and existing records. Unknown terms stay visible. Reuse sourced observations across briefs with `get_company_research` and `save_company_research`.
 - **Recent activity loads incrementally.** SQLite pages the event log, and the desktop requests only newer events on refresh. Coordinator writes now sync the transaction log before returning a submission permit.
