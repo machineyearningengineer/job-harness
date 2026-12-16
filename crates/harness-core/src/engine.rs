@@ -22,6 +22,7 @@ mod daily;
 pub use daily::{pending_mail_actions, validate_daily_events};
 mod query;
 mod recovery;
+mod research;
 mod runs;
 mod submission;
 mod tracking;
@@ -485,6 +486,8 @@ impl Engine {
             "context_pack" => self.context_pack(args),
             "workflow_check" => crate::workflow::check(&self.root, args),
             "preview_packet" => self.preview_packet(args, state),
+            "get_company_research" => self.get_company_research(args),
+            "save_company_research" => self.save_company_research(args, state, changes),
             "screen_vacancies" => self.screen_vacancies(args, state),
             "check_duplicate" => self.duplicate(
                 state,
@@ -904,6 +907,7 @@ fn recovery(code: &str) -> &'static str {
             "Configure or create the missing ledger file; do not substitute another identity."
         }
         "stale_cursor" => "Refresh the newest event page before resuming incremental reads.",
+        "stale_research" => "Read get_company_research again and merge changes before saving.",
         "stale_checkpoint" => "Read get_run, reconcile the work list and use its current revision.",
         "pending_recovery" => "Call rebuild_pipeline to finish the interrupted local update.",
         "recovery_conflict" => {

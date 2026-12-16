@@ -19,6 +19,7 @@ export interface ToolArguments {
   "finish_run": { "run_id": string; "status": "completed" | "partial" | "blocked"; "summary": string; "evidence": Array<string>; "idempotency_key": string; };
   "finish_submission": { "attempt_id": string; "outcome": "submitted" | "outcome_unknown" | "not_submitted"; "summary": string; "evidence": Array<string>; "receipt_path"?: string; "idempotency_key": string; };
   "get_approved_answer": { "query": string; "offset"?: number; "limit"?: number; };
+  "get_company_research": { "company": string; "company_site": string; "max_age_days"?: number; };
   "get_packet": { "packet_id": string; };
   "get_run": { "run_id": string; "offset"?: number; "limit"?: number; };
   "inspect_tools": { "names"?: Array<string>; "include_schemas"?: boolean; };
@@ -45,6 +46,7 @@ export interface ToolArguments {
   "review_note": { "note_id": string; "proposal_id"?: string; "include_original"?: boolean; };
   "review_queue": { "offset"?: number; "limit"?: number; "mail_observations_path"?: string; };
   "save_artifact": { "name": string; "content_base64": string; "idempotency_key": string; };
+  "save_company_research": { "run_id": string; "company": string; "company_site": string; "expected_sha256": (string) | (null); "facts": Array<{ "topic": string; "text": string; "source": string; "kind": "official" | "third_party" | "recruiter" | "interview"; "observed_on": string; }>; "idempotency_key": string; };
   "save_receipt": { "run_id": string; "path": string; "idempotency_key": string; };
   "screen_vacancies": { "listings": Array<{ "id": string; "company": string; "vacancy_url": string; "posting_id"?: string; "job": { "salary"?: ("unknown") | ({ "min": number; "max"?: number; "currency": string; "period": "year" | "month" | "day" | "hour"; }) | ({ "min"?: number; "max": number; "currency": string; "period": "year" | "month" | "day" | "hour"; }); "location"?: string; "work_arrangement"?: "remote" | "hybrid" | "onsite" | "unknown"; "office_days_per_week"?: ("unknown") | (number); }; }>; };
   "search_workspace": { "query": string; "limit"?: number; };

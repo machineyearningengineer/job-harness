@@ -289,7 +289,16 @@ pub fn journal_path(root: &Path, relative: &str) -> Result<PathBuf> {
         &[".md", ".json"],
     )?;
     storage::reject_symlink_ancestors(&path)?;
-    if relative.starts_with("context/intake/") {
+    let research = relative
+        .strip_prefix("context/companies/")
+        .and_then(|name| name.strip_suffix(".json"))
+        .is_some_and(|key| {
+            key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        });
+    if research || relative.starts_with("context/intake/") {
         return Ok(path);
     }
     if path.parent() != Some(root.canonicalize()?.join("applications").as_path())
@@ -297,7 +306,7 @@ pub fn journal_path(root: &Path, relative: &str) -> Result<PathBuf> {
     {
         return Err(Error::new(
             "path_denied",
-            "Journal paths must be canonical vacancy records or explicit intake data",
+            "Journal paths must be canonical vacancy records, company research or explicit intake data",
         ));
     }
     Ok(path)

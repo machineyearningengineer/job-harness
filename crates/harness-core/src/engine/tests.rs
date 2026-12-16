@@ -2741,3 +2741,48 @@ fn screening_applies_packet_filters_and_keeps_uncertainty_visible() {
         1
     );
 }
+
+#[test]
+fn company_research_is_sourced_dated_and_guarded_against_lost_updates() {
+    let dir = fixture();
+    let h = Engine::open(dir.path()).unwrap();
+    let run = start(&h, 1);
+    let query = json!({"company":"ACME","company_site":"https://acme.example.invalid/about"});
+    let read = |engine: &Engine| call(engine, "get_company_research", query.clone());
+    assert!(read(&h)["sha256"].is_null());
+    let mut args = json!({"run_id":run,"company":"Acme","company_site":"https://acme.example.invalid","expected_sha256":null,"idempotency_key":"research",
+        "facts":[{"topic":"Product","text":"Example product","source":"https://acme.example.invalid/about","kind":"official","observed_on":"2001-01-01"},
+                 {"topic":"Interview","text":"Example discussion","source":"applications/acme-engineer-123.md","kind":"interview","observed_on":h.today().unwrap()}]});
+    let saved = call(&h, "save_company_research", args.clone());
+    drop(h);
+    let h = Engine::open(dir.path()).unwrap();
+    assert_eq!(saved, call(&h, "save_company_research", args.clone()));
+    let current = read(&h);
+    assert_eq!(saved["sha256"], current["sha256"]);
+    assert_eq!(current["facts"][0]["stale"], true);
+    assert_eq!(current["facts"][1]["stale"], false);
+    let mut other = query.clone();
+    other["company_site"] = json!("https://other.example.invalid");
+    assert_eq!(call(&h, "get_company_research", other)["facts"], json!([]));
+    args["idempotency_key"] = json!("revision");
+    assert_eq!(
+        h.call("save_company_research", &args)["error"]["code"],
+        "stale_research"
+    );
+    args["expected_sha256"] = saved["sha256"].clone();
+    args["facts"][0]["observed_on"] = json!("2999-01-01");
+    assert_eq!(
+        h.call("save_company_research", &args)["error"]["code"],
+        "invalid_arguments"
+    );
+    args["facts"][0]["observed_on"] = json!(h.today().unwrap());
+    args["facts"][0]["source"] = json!("applications/absent.md");
+    assert_eq!(h.call("save_company_research", &args)["ok"], false);
+    args["facts"][0]["source"] = json!("https://acme.example.invalid/product");
+    call(&h, "save_company_research", args);
+    fs::remove_file(dir.path().join("applications/acme-engineer-123.md")).unwrap();
+    let updated = read(&h);
+    assert_eq!(updated["facts"][0]["stale"], false);
+    assert_eq!(updated["facts"][1]["stale"], true);
+    assert!(h.journal_path("context/companies/other.json").is_err());
+}
