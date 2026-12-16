@@ -6,8 +6,9 @@
 //! agent, forwards only what follows `seen`, and answers `prompt`, the request the
 //! old process left open, when that turn ends, or with an error if it never began.
 //! When the host goes away, as it does to start a new build, this process waits up to
-//! [`RECONNECT`] for it, answers what it had in flight as lost, and attaches its
-//! sessions again: the host reopens each one when next used.
+//! [`RECONNECT`] for it and attaches its sessions again. A host that only hung up
+//! replays them, and the turns it still runs answer their prompts; a new host
+//! reopens each session when next used, and what waited on the old one is lost.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::{
@@ -78,6 +79,12 @@ enum Send {
 
 fn fail(id: &V, code: i32, message: &str) -> Send {
     Send::Client(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+}
+
+/// The answer to a request whose host went away before answering it.
+fn lost(id: &V) -> V {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,
+        "message":"The desk restarted before answering; check the chat before sending it again"}})
 }
 
 impl Bridge {
@@ -222,7 +229,14 @@ impl Bridge {
             }
             _ => return Some(fail(id, -32601, "Unsupported ACP method")),
         }
-        Some(self.send(p,json!({"op":"call","method":method,"params":params,"ordered":true,"turn":Uuid::new_v4().to_string()})))
+        let turn = Uuid::new_v4().to_string();
+        if method == "session/prompt" {
+            p.params = json!({"turn": turn});
+        }
+        Some(self.send(
+            p,
+            json!({"op":"call","method":method,"params":params,"ordered":true,"turn":turn}),
+        ))
     }
 
     fn host(&mut self, mut msg: V) -> Option<Send> {
@@ -266,8 +280,9 @@ impl Bridge {
             }
             let question = event["method"] == "elicitation/create";
             if event["method"] == "session/request_permission" || question {
-                // The same key for the same event, so a replayed request keeps it.
-                let key = format!("{sid}:{seq}");
+                // The same key for the same event, so a replayed request keeps it; the
+                // boot keeps a late answer from reaching a new host's request.
+                let key = format!("{}:{sid}:{seq}", self.boot);
                 let options = if question {
                     json!(ELICITATION)
                 } else {
@@ -284,12 +299,12 @@ impl Bridge {
             }
             event["params"]["_meta"][TAG] = json!(session.tag);
             event["params"]["_meta"][SEQ] = json!(seq);
+            event["params"]["_meta"][BOOT] = json!(self.boot);
             return Some(Send::Client(event));
         }
         let mut p = self.requests.remove(&msg["id"].as_u64()?)?;
         if p.method == "rejoin" {
-            self.boot = msg["result"]["boot"].as_str()?.into();
-            return None;
+            return self.rejoined(&p, &msg);
         }
         if p.method == "reattach" {
             return self.reattached(p, &msg);
@@ -379,46 +394,59 @@ impl Bridge {
         Some(Send::Client(msg))
     }
 
-    /// The host went away and another listens now: what was in flight is lost, its
-    /// sessions' events start again from 1, and each attached session is attached anew.
+    /// The host went away: attach each ready session again from its first event.
+    /// What reached the client is not sent again, and a prompt in flight waits for its
+    /// turn's end, until [`Self::rejoined`] tells whether the host restarted.
     fn rejoin(&mut self) -> Vec<Send> {
-        let lost = |id: &V| {
-            fail(
-                id,
-                -32000,
-                "The desk restarted before answering; check the chat before sending it again",
-            )
-        };
-        let mut sends: Vec<Send> = self
-            .requests
-            .drain()
-            .filter(|(_, p)| p.method != "rejoin")
-            .map(|(_, p)| lost(&p.id))
-            .collect();
-        sends.extend(
-            self.deferred
-                .drain(..)
-                .map(|(_, _, reply)| Send::Client(reply)),
-        );
+        let mut sends = Vec::new();
+        for (_, p) in std::mem::take(&mut self.requests) {
+            match self.sessions.get_mut(&p.session) {
+                _ if p.method == "rejoin" => {}
+                Some(session) if p.method == "session/prompt" && session.ready => {
+                    session.waiting = Some((p.id, Some(p.params["turn"].clone())));
+                }
+                _ => sends.push(Send::Client(lost(&p.id))),
+            }
+        }
         self.permissions.clear();
         self.sessions.retain(|_, session| session.ready);
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         for sid in ids {
             let session = self.sessions.get_mut(&sid).expect("listed");
-            if let Some((prompt, _)) = session.waiting.take() {
-                sends.push(lost(&prompt));
-            }
-            (session.seq, session.seen, session.replay, session.busy) = (0, 0, 0, false);
+            session.seen = session.seen.max(session.seq);
+            session.seq = 0;
             let p = Pending {
                 id: V::Null,
                 method: "rejoin".into(),
                 session: sid.clone(),
                 tag: String::new(),
-                params: V::Null,
+                params: json!({"boot": self.boot}),
             };
             sends.push(self.send(p, json!({"op":"attach","session":sid,"after":0})));
         }
         sends
+    }
+
+    /// A session attached again. A new host has none of its events or turns: its
+    /// events are all new, and the answers that waited on the old host are lost.
+    fn rejoined(&mut self, p: &Pending, msg: &V) -> Option<Send> {
+        let boot = msg["result"]["boot"].as_str()?.to_owned();
+        let restarted = p.params["boot"] != boot.as_str();
+        self.boot = boot;
+        let sid = &p.session;
+        let session = self.sessions.get_mut(sid)?;
+        session.replay = msg["result"]["latest"].as_u64().unwrap_or(0);
+        if restarted {
+            session.seen = 0;
+            session.busy = false;
+            for deferred in self.deferred.iter_mut().filter(|(s, ..)| s == sid) {
+                *deferred = (sid.clone(), 0, lost(&deferred.2["id"]));
+            }
+            if let Some((prompt, _)) = session.waiting.take() {
+                self.deferred.push((sid.clone(), 0, lost(&prompt)));
+            }
+        }
+        None
     }
 
     /// Answer a reattach once its replay is through, so the questions it holds are
@@ -540,8 +568,9 @@ pub(crate) async fn proxy(
                     Err(_)=>Some(fail(&V::Null,-32700,"Invalid JSON")),
                 })
             }
-            line=events.next_line()=> match line {
-                Ok(Some(line)) => Vec::from_iter(bridge.host(serde_json::from_str(&line)?)),
+            line=events.next_line()=> match line.ok().flatten().map(|l| serde_json::from_str(&l)) {
+                Some(Ok(event)) => Vec::from_iter(bridge.host(event)),
+                // Gone, or cut off mid-line as it stopped.
                 _ => {
                     (events, host) = connect(socket).await?;
                     bridge.rejoin()

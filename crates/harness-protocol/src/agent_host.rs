@@ -66,6 +66,8 @@ pub const SESSION_IDLE_CLOSE: Duration = Duration::from_secs(10 * 60);
 pub const SWITCH_EXIT: i32 = 75;
 /// Lines queued for one client before its attach streams wait (and then fall behind).
 const OUTBOX: usize = 256;
+/// How long a host stopping for a new build lets each client receive what is queued.
+const CLOSE_FLUSH: Duration = Duration::from_secs(5);
 
 type Line = Arc<str>;
 
@@ -694,11 +696,12 @@ impl Host {
         }
     }
 
-    /// Whether this host's executable was replaced since it started.
+    /// Whether this host's executable was replaced since it started; not if it was
+    /// only removed, as nothing could start in its place.
     fn replaced(&self) -> bool {
         self.exe
             .as_ref()
-            .is_some_and(|(path, id)| file_id(path) != Some(*id))
+            .is_some_and(|(path, id)| file_id(path).is_some_and(|now| now != *id))
     }
 
     /// Refuse new agent work if none is running now; false, and nothing refused, if
@@ -733,10 +736,20 @@ impl Host {
         });
         let mut lines = BufReader::new(read).lines();
         let mut closing = self.closing.subscribe();
+        let mut writer = writer;
         loop {
             let line = tokio::select! {
-                line = lines.next_line() => line,
-                _ = closing.wait_for(|closing| *closing) => break,
+                line = lines.next_line() => Some(line),
+                _ = closing.wait_for(|closing| *closing) => None,
+            };
+            let Some(line) = line else {
+                // Hang up after what is queued, such as a turn's last events.
+                let flushed = async {
+                    let _ = out.send(None).await;
+                    let _ = (&mut writer).await;
+                };
+                let _ = tokio::time::timeout(CLOSE_FLUSH, flushed).await;
+                break;
             };
             let Ok(Some(line)) = line else { break };
             if let Ok(request) = serde_json::from_str::<Value>(&line) {
@@ -863,14 +876,16 @@ impl Host {
 /// replaced and nothing was running; the caller exits with [`SWITCH_EXIT`].
 pub async fn run(path: &std::path::Path, agents: Vec<(String, String)>) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
-    serve(path, agents, SESSION_IDLE_CLOSE, Some(exe)).await
+    // The file this process runs, even if it was replaced since: then it switches at once.
+    let id = file_id("/proc/self/exe".as_ref()).or_else(|| file_id(&exe));
+    serve(path, agents, SESSION_IDLE_CLOSE, id.map(|id| (exe, id))).await
 }
 
 async fn serve(
     path: &std::path::Path,
     agents: Vec<(String, String)>,
     session_idle: Duration,
-    exe: Option<std::path::PathBuf>,
+    exe: Option<(std::path::PathBuf, FileId)>,
 ) -> anyhow::Result<()> {
     let listener = crate::remote::bind_unix(path, 0o600)?;
     eprintln!(
@@ -892,7 +907,7 @@ async fn serve(
         waiting: Mutex::default(),
         clients: AtomicU64::new(0),
         hows: Arc::new(Hows::load(path.with_extension("sessions"))),
-        exe: exe.and_then(|exe| Some((exe.clone(), file_id(&exe)?))),
+        exe,
         active: AtomicU64::new(0),
         draining: AtomicBool::new(false),
         closing: watch::channel(false).0,
@@ -912,12 +927,22 @@ async fn serve(
             accepted = listener.accept() => {
                 tokio::spawn(host.clone().client(accepted?.0));
             }
-            _ = &mut switched => break,
+            ended = &mut switched => {
+                // A reaper that panicked is a crash, not a new build.
+                if let Err(err) = ended { std::panic::resume_unwind(err.into_panic()) }
+                break;
+            }
         }
     }
     drop(listener);
     eprintln!("job-harness agent host: a new build is installed; stopping for it");
+    // A turn that just ended may still have events on their way to a client's queue.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     host.closing.send_replace(true);
+    let flushing = std::time::Instant::now();
+    while host.clients.load(Ordering::SeqCst) > 0 && flushing.elapsed() < CLOSE_FLUSH {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     for agent in &host.agents {
         *agent.proc.lock().await = None; // dropping the child stops it
     }
@@ -1480,14 +1505,14 @@ for line in sys.stdin:
         let exe = dir.path().join("jh");
         std::fs::write(&exe, "old").unwrap();
         let path = dir.path().join("a.sock");
-        let start = |exe: Option<std::path::PathBuf>| {
+        let start = |exe: Option<(std::path::PathBuf, FileId)>| {
             let (path, agents) = (
                 path.clone(),
                 vec![("fake".to_owned(), format!("python3 {}", script.display()))],
             );
             tokio::spawn(async move { serve(&path, agents, Duration::from_millis(200), exe).await })
         };
-        let old = start(Some(exe.clone()));
+        let old = start(Some((exe.clone(), file_id(&exe).unwrap())));
         let cfg = dir.path().join("servers.json");
         std::fs::write(&cfg, r#"[{"name":"tools","command":"/trusted"}]"#).unwrap();
         let (local, remote) = UnixStream::pair().unwrap();
@@ -1510,7 +1535,9 @@ for line in sys.stdin:
         next(&mut rx).await;
         send(&mut tx, json!({"id":2,"method":"session/new","params":{}})).await;
         let tag = "org.job-harness/acp-session";
-        let mark = next(&mut rx).await["result"]["_meta"][tag].clone();
+        let opened = next(&mut rx).await;
+        let mark = opened["result"]["_meta"][tag].clone();
+        let first_boot = opened["result"]["_meta"]["org.job-harness/acp-boot"].clone();
         next(&mut rx).await; // the tag the agent's server got
 
         send(&mut tx,json!({"id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"text":"hold"}]}})).await;
@@ -1552,6 +1579,8 @@ for line in sys.stdin:
                 break;
             }
             assert_eq!(event["params"]["_meta"][tag], mark);
+            let boot = &event["params"]["_meta"]["org.job-harness/acp-boot"];
+            assert!(boot.is_string() && *boot != first_boot, "{event}");
         }
         assert!(
             texts.contains(&json!(r#"["/pinned", "/trusted"]"#)),
@@ -1559,6 +1588,50 @@ for line in sys.stdin:
         );
         assert!(!texts.contains(&json!("history")), "{texts:?}");
         new.abort();
+    }
+
+    /// A chat too slow for its feed is hung up on by a host that keeps running: `jh acp`
+    /// attaches again without repeating an event, and the turn's end still answers.
+    #[tokio::test]
+    async fn a_chat_that_fell_behind_rejoins_the_same_host_without_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = host(dir.path(), &[]).await;
+        let (local, remote) = UnixStream::pair().unwrap();
+        let (rx, tx) = remote.into_split();
+        tokio::spawn(async move {
+            crate::acp::proxy(&path, "fake", None, None, rx, tx)
+                .await
+                .unwrap()
+        });
+        let (rx, mut tx) = local.into_split();
+        let mut rx = BufReader::new(rx).lines();
+        send(
+            &mut tx,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+        )
+        .await;
+        next(&mut rx).await;
+        send(&mut tx, json!({"id":2,"method":"session/new","params":{}})).await;
+        let boot = next(&mut rx).await["result"]["_meta"]["org.job-harness/acp-boot"].clone();
+        send(&mut tx,json!({"id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"text":"flood"}]}})).await;
+        // Not reading: the proxy stops reading the host, whose feed falls behind.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut seqs = Vec::new();
+        let answer = loop {
+            let event = next(&mut rx).await;
+            if event["id"] == 3 {
+                break event;
+            }
+            assert_eq!(event["params"]["_meta"]["org.job-harness/acp-boot"], boot);
+            seqs.push(
+                event["params"]["_meta"]["org.job-harness/acp-seq"]
+                    .as_u64()
+                    .unwrap(),
+            );
+        };
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "an event came twice");
+        assert!(seqs.len() < 3000, "the host never hung up: {}", seqs.len());
     }
 
     #[tokio::test]
