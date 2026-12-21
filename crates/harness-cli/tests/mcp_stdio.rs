@@ -241,6 +241,11 @@ fn exercise(flags: &[&str]) {
         assert_eq!(out["error"]["code"].as_str(), expected, "{name}: {out}");
     }
     if full {
+        let paged = call(
+            "query_batch",
+            json!({"steps":[{"id":"read","tool":"read_record","arguments":{"path":"applications/approved-answers.md","offset":999999}},{"id":"next","tool":"list_operations","arguments":{}}]}),
+        );
+        assert_eq!(paged["error"]["code"], "invalid_arguments");
         let large = "x".repeat(100_000);
         let error = call("get_workspace", json!({(large):true}));
         assert_eq!(error["error"]["code"], "invalid_arguments");

@@ -82,7 +82,7 @@ pub fn mcp_connection(executable: &Path, root: &Path, profile: &str) -> Value {
 pub fn deferred(tool: &str) -> Value {
     json!({"schema_version":2,"ok":false,"data":null,"error":{
         "code":"deferred_tool","message":"Load this specialized schema and use a bounded batch.",
-        "retryable":false,"recovery":"Inspect the schema, then use query_batch or execute_batch."
+        "retryable":false,"recovery":"Inspect the schema, then use its indicated batch route."
     },"next":[{"tool":"inspect_tools","arguments":{"names":[tool],"include_schemas":true},
         "reason":"Load the specialized schema before batching it."}]})
 }

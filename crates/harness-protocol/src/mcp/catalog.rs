@@ -123,7 +123,7 @@ fn description(name: &str) -> Option<&'static str> {
             "Search indexed evidence across files. Use application history for stage filters."
         }
         "read_record" => {
-            "Read source text and its hash. Follow next_offset in bytes for large files."
+            "Read source text and its hash. Follow next_offset in bytes using direct calls."
         }
         "query_batch" => {
             "Run up to 20 reads. Reference earlier results with {\"$ref\":\"step.data.field\"}. No nested batches."
@@ -164,7 +164,7 @@ fn description(name: &str) -> Option<&'static str> {
         }
         "reconcile_archive" => "Resolve a previously uncertain archive using fresh evidence.",
         "read_artifact" => {
-            "Read base64 and file hash. Concatenate pages at next_offset (base64 characters) and verify the hash."
+            "Read base64 and file hash. Use direct calls at next_offset (base64 characters) to concatenate pages and verify the hash."
         }
         "save_artifact" => "Store immutable bytes by content hash for later use in a packet.",
         "save_receipt" => "Copy submission evidence into the workspace.",

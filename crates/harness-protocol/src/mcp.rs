@@ -76,12 +76,25 @@ impl McpServer {
         filters: Filters,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(matches!(profile, "focused" | "full"), "Invalid profile");
-        let catalog = project(
+        let mut catalog = project(
             specs,
             &boot["data"]["settings"]["permissions"],
             coordination_only,
             &filters,
         )?;
+        if profile == "focused" && filters.toolsets.is_none() {
+            let inspect = catalog.contains_key("inspect_tools");
+            let reads = inspect && catalog.contains_key("query_batch");
+            let writes = inspect && catalog.contains_key("execute_batch");
+            catalog.retain(|name, spec| {
+                FOCUSED_TOOLS.contains(&name.as_str())
+                    || if spec["annotations"]["readOnlyHint"] == true {
+                        reads
+                    } else {
+                        writes
+                    }
+            });
+        }
         let tools = catalog
             .iter()
             .filter(|(name, _)| {
@@ -184,11 +197,11 @@ impl McpServer {
                     return invalid("Check batch arguments against the child schema");
                 }
                 if matches!(child.as_str(), "read_record" | "read_artifact")
-                    && step["arguments"].get("offset").is_some_and(|v| !v.is_u64())
+                    && step["arguments"].get("offset").is_some()
                 {
-                    return invalid("Use a literal page offset");
+                    return invalid("Use a direct file read to request an offset");
                 }
-                children.push((child.clone(), take_offset(&child, &mut step["arguments"])));
+                children.push(child.clone());
                 step["tool"] = json!(catalog::engine_args(&child, &mut step["arguments"]));
             }
         }
@@ -212,8 +225,7 @@ impl McpServer {
                 .and_then(|d| d.get_mut("results"))
                 .and_then(Value::as_array_mut)
         {
-            for (row, (child, offset)) in rows.iter_mut().zip(children) {
-                page(&child, &mut row["result"], offset);
+            for (row, child) in rows.iter_mut().zip(children) {
                 row["tool"] = json!(child);
             }
         }
@@ -340,7 +352,7 @@ fn bounded(mut out: Value) -> Value {
     if out["error"]["code"] == "invalid_arguments" {
         return invalid("Invalid arguments. Check the input schema.");
     }
-    let mut data = json!({"truncated":true,"message":"Result exceeds 32 KiB. Narrow reads or inspect saved state. Never repeat a write or external action based on this response."});
+    let mut data = json!({"truncated":true,"message":"Result exceeds 32 KiB. Read files individually, narrow queries or inspect saved state. Never repeat a write or external action based on this response."});
     for key in [
         "completed",
         "failed_step",

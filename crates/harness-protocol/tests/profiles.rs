@@ -108,3 +108,20 @@ fn invalid_inputs_never_dispatch_to_remote() {
     let result=server.invoke("execute_batch",&json!({"steps":[{"id":"one","tool":"save_note","arguments":{"text":"x","source_kind":"personal_notes","idempotency_key":"a"}},{"id":"two","tool":"rebuild_pipeline","arguments":{"idempotency_key":{"$ref":"one.data.note_id"},"bad":true}}]}));
     assert_eq!(result["error"]["code"], "invalid_arguments");
 }
+
+#[test]
+fn focused_discovery_requires_a_callable_route() {
+    let temp = tempfile::tempdir().unwrap();
+    workspace::initialize(temp.path()).unwrap();
+    let mut specs = contracts::specs().clone();
+    specs.remove("query_batch");
+    let server = McpServer::new(temp.path(), "focused", &Value::Object(specs)).unwrap();
+    let tools = server.invoke("inspect_tools", &json!({}));
+    assert!(
+        !tools["data"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "list_operations" || t["via"] == "query_batch")
+    );
+}
