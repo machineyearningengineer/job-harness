@@ -148,12 +148,8 @@ impl Installed {
                 catalog.next_cursor.is_none(),
                 "Artifact verifier expects a bounded complete catalog"
             );
-            let projected = job_harness_protocol::mcp::project(
-                specs,
-                &Value::Null,
-                false,
-                &Default::default(),
-            )?;
+            let projected =
+                job_harness_protocol::mcp::project(specs, &json!({}), false, &Default::default())?;
             let expected: BTreeSet<String> = projected
                 .keys()
                 .filter(|n| {

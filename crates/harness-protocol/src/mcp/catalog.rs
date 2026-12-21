@@ -1,5 +1,5 @@
 use super::*;
-use harness_core::contracts;
+use harness_core::{HarnessError, contracts};
 
 pub fn public_name(name: &str) -> &str {
     match name {
@@ -72,6 +72,8 @@ fn group(name: &str) -> &'static str {
         _ => "applications",
     }
 }
+/// Listed with any toolset whose tools require a run_id.
+const RUN_LIFECYCLE: &[&str] = &["start_run", "get_run", "finish_run"];
 #[derive(Default, Clone, Debug, clap::Args)]
 pub struct Filters {
     /// Only expose operations that cannot change the ledger.
@@ -94,18 +96,24 @@ impl Filters {
                     Some(("toolsets", s)) if self.toolsets.is_none() => {
                         self.toolsets = Some(s.into())
                     }
-                    _ => anyhow::bail!("Invalid MCP filter"),
+                    _ => {
+                        return Err(HarnessError::validation(format!(
+                            "Invalid MCP filter {pair:?}. Use read_only=true, read_only=false or one toolsets=workspace,runs"
+                        ))
+                        .into());
+                    }
                 }
             }
         }
         if let Some(s) = &self.toolsets {
-            anyhow::ensure!(
-                s.split(',').all(|g| matches!(
-                    g,
-                    "workspace" | "applications" | "runs" | "inbox" | "notes"
-                )),
-                "Unknown MCP toolset"
-            );
+            const TOOLSETS: [&str; 5] = ["workspace", "applications", "runs", "inbox", "notes"];
+            if let Some(unknown) = s.split(',').find(|g| !TOOLSETS.contains(g)) {
+                return Err(HarnessError::validation(format!(
+                    "Unknown MCP toolset {unknown:?}. Choose from {}",
+                    TOOLSETS.join(", ")
+                ))
+                .into());
+            }
         }
         Ok(self)
     }
@@ -117,13 +125,13 @@ fn description(name: &str) -> Option<&'static str> {
             "List available operations or fetch up to ten named input schemas. Use the indicated batch for indirect operations."
         }
         "find_application" => {
-            "Filter application history by stage or vacancy text. Omit filters for recent records."
+            "Filter tracked applications by stage or vacancy text. Omit filters to page every record in path order."
         }
         "search_workspace" => {
-            "Search indexed evidence across files. Use application history for stage filters."
+            "Search indexed evidence across files. Use find_application to filter tracked vacancies by stage."
         }
         "read_record" => {
-            "Read source text and its hash. Follow next_offset in bytes using direct calls."
+            "Read Markdown or JSON source text and its hash. Follow next_offset in bytes using direct calls."
         }
         "query_batch" => {
             "Run up to 20 reads. Reference earlier results with {\"$ref\":\"step.data.field\"}. No nested batches."
@@ -132,13 +140,22 @@ fn description(name: &str) -> Option<&'static str> {
             "Commit up to 20 writes in order. Stops at first failure without rollback. No nested batches or one-shot permits."
         }
         "prepare_application" => {
-            "Freeze a packet and reserve a vacancy together. This does not start submission."
+            "Freeze a packet and reserve its vacancy in one call. Prefer this to prepare_packet then reserve_submission. This does not start submission."
         }
         "begin_submission" => {
             "Mark an attempt submitting immediately before one external submit. Reconcile uncertainty before any retry."
         }
         "begin_mail_archive" => {
             "Issue one archive permit after human approval and fresh mailbox readback. Never retry blindly."
+        }
+        "start_run" => {
+            "Start a logged run and get the run_id that writes require. Records the request; grants no permission."
+        }
+        "get_run" => {
+            "Read a run's attempts, saved work and recovery state. Follow checkpoint_page.next_offset with checkpoint_offset in direct calls."
+        }
+        "prepare_packet" => {
+            "Freeze the exact CV, answers and vacancy without reserving. Use prepare_application to do both."
         }
         "pause_run" => {
             "Keep reservations while waiting for a human answer. Paused runs cannot begin submissions."
@@ -164,113 +181,211 @@ fn description(name: &str) -> Option<&'static str> {
         }
         "reconcile_archive" => "Resolve a previously uncertain archive using fresh evidence.",
         "read_artifact" => {
-            "Read base64 and file hash. Use direct calls at next_offset (base64 characters) to concatenate pages and verify the hash."
+            "Read a PDF, image or other saved file as base64; use read_record for text. Concatenate direct calls at next_offset, then verify the hash."
         }
         "save_artifact" => "Store immutable bytes by content hash for later use in a packet.",
         "save_receipt" => "Copy submission evidence into the workspace.",
         _ => return None,
     })
 }
+/// What this session was launched with. The catalog and every refusal come from here.
+#[derive(Clone)]
+pub(super) struct Scope {
+    /// The workspace's own flags, or null when they could not be read at startup.
+    pub permissions: Value,
+    pub restricted: bool,
+    pub filters: Filters,
+}
+/// A one-shot tool and the permission flags of which it needs one.
+fn permits(name: &str) -> &'static [&'static str] {
+    match name {
+        "begin_submission" => &["auto_apply_portal", "auto_send_first_contact_email"],
+        "begin_mail_archive" => &["auto_archive_mail"],
+        _ => &[],
+    }
+}
+fn writes(name: &str) -> bool {
+    contracts::is_read_only(&engine_args(name, &mut json!({}))) == Some(false)
+}
+pub(super) fn known(name: &str) -> bool {
+    contracts::specs().contains_key(&engine_args(name, &mut json!({})))
+}
+/// The MCP-only argument that continues a long result. The engine never sees it.
+pub(super) fn page_arg(name: &str) -> Option<&'static str> {
+    match name {
+        "read_record" | "read_artifact" => Some("offset"),
+        "get_run" => Some("checkpoint_offset"),
+        _ => None,
+    }
+}
+impl Scope {
+    /// Why this session leaves a tool out, and what would change that.
+    pub fn excluded(&self, name: &str) -> Option<(String, &'static str)> {
+        if name == "daily_update" {
+            return Some((
+                "daily_update is a CLI name.".into(),
+                "Use record_mail_review, approve_archive, withdraw_archive, begin_mail_archive, record_archive_outcome or reconcile_archive.",
+            ));
+        }
+        if !known(name) {
+            return None;
+        }
+        if self.filters.read_only && writes(name) {
+            return Some((
+                "This session is read-only.".into(),
+                "Report what you found. To make changes, the user restarts the MCP server without the read-only filter.",
+            ));
+        }
+        if let Some(chosen) = &self.filters.toolsets
+            && group(name) != "discovery"
+            && !chosen.split(',').any(|g| g == group(name))
+        {
+            return Some((
+                format!(
+                    "{name} is in the {} toolset. This session has {chosen}.",
+                    group(name)
+                ),
+                "To use it, the user adds that toolset to the MCP server's launch options and restarts it.",
+            ));
+        }
+        let flags = permits(name);
+        // Unknown permissions stay listed: the engine checks them again on every call.
+        if !flags.is_empty()
+            && !self.permissions.is_null()
+            && !flags.iter().any(|flag| self.permissions[flag] == true)
+        {
+            return Some((
+                format!(
+                    "{name} was not permitted when this session started: config permissions.{} was not true.",
+                    flags.join(" or permissions.")
+                ),
+                "Leave the prepared work for the candidate. Only they can change this setting, then restart the MCP server.",
+            ));
+        }
+        None
+    }
+}
+/// The catalog for a workspace with `permissions`; null means they are unknown.
 pub fn project(
     specs: &Value,
     permissions: &Value,
     restricted: bool,
     filters: &Filters,
 ) -> anyhow::Result<serde_json::Map<String, Value>> {
-    let mut catalog = serde_json::Map::new();
-    for (source, spec) in specs
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("Invalid catalog"))?
-    {
-        let read = contracts::is_read_only(source) == Some(true);
-        if (filters.read_only && !read)
-            || (restricted
+    Scope {
+        permissions: permissions.clone(),
+        restricted,
+        filters: filters.clone(),
+    }
+    .project(specs)
+}
+impl Scope {
+    pub fn project(&self, specs: &Value) -> anyhow::Result<serde_json::Map<String, Value>> {
+        let restricted = self.restricted;
+        let mut catalog = serde_json::Map::new();
+        // Tools a chosen toolset cannot work without, such as start_run for application writes.
+        let mut lifecycle = serde_json::Map::new();
+        for (source, spec) in specs
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Invalid catalog"))?
+        {
+            let read = contracts::is_read_only(source) == Some(true);
+            if restricted
                 && !source.ends_with("_batch")
-                && !crate::coordination_call(source, &json!({})))
-        {
-            continue;
-        }
-        if (source == "begin_submission"
-            && permissions["auto_apply_portal"] != true
-            && permissions["auto_send_first_contact_email"] != true)
-            || (source == "begin_mail_archive" && permissions["auto_archive_mail"] != true)
-        {
-            continue;
-        }
-        let mut add = |name: &str, mut input: Value| {
-            if group(name) != "discovery"
-                && filters
-                    .toolsets
-                    .as_ref()
-                    .is_some_and(|s| !s.split(',').any(|g| g == group(name)))
+                && !crate::coordination_call(source, &json!({}))
             {
-                return;
+                continue;
             }
-            if restricted && name == "record_event" {
-                for key in ["tracking", "correction_reason"] {
-                    input["properties"].as_object_mut().unwrap().remove(key);
+            let mut add = |name: &str, mut input: Value| {
+                let needed = RUN_LIFECYCLE.contains(&name)
+                    && self.filters.toolsets.is_some()
+                    && !(self.filters.read_only && !read);
+                let left_out = self.excluded(name).is_some();
+                if left_out && !needed {
+                    return;
                 }
-            }
-            if matches!(name, "read_artifact" | "read_record") {
-                input["properties"]["offset"] =
-                    json!({"type":"integer","minimum":0,"maximum":14000000});
-            }
-            let destructive = matches!(
-                name,
-                "execute_batch"
-                    | "update_application"
-                    | "record_event"
-                    | "save_company_research"
-                    | "checkpoint_run"
-                    | "begin_submission"
-                    | "begin_mail_archive"
-                    | "finish_submission"
-                    | "rebuild_pipeline"
-                    | "record_adapter_result"
-            );
-            catalog.insert(
-                name.into(),
-                json!({
-                    "name":name,
-                    "description":description(name).or_else(||spec["description"].as_str()),
-                    "inputSchema":input,
-                    "annotations":{
-                        "readOnlyHint":read,
-                        "destructiveHint":destructive,
-                        "openWorldHint":false,
-                        "idempotentHint":name!="execute_batch"
+                if restricted && name == "record_event" {
+                    for key in ["tracking", "correction_reason"] {
+                        input["properties"].as_object_mut().unwrap().remove(key);
                     }
-                }),
-            );
-        };
-        if source == "daily_update" {
-            for &(name, _, fields) in MAIL {
-                let mut input = spec["inputSchema"].clone();
-                let mut keys = vec!["run_id", "idempotency_key"];
-                if name != "record_mail_review" {
-                    keys.extend(["plan_id", "expected_plan_sha256"])
                 }
-                keys.extend(fields);
-                input["properties"]
-                    .as_object_mut()
-                    .unwrap()
-                    .retain(|k, _| keys.contains(&k.as_str()));
-                input["required"] = json!(keys);
-                add(name, input);
+                if matches!(name, "read_artifact" | "read_record") {
+                    input["properties"]["offset"] =
+                        json!({"type":"integer","minimum":0,"maximum":14000000});
+                }
+                if name == "get_run" {
+                    input["properties"]["checkpoint_offset"] =
+                        json!({"type":"integer","minimum":0,"maximum":1040});
+                }
+                let destructive = matches!(
+                    name,
+                    "execute_batch"
+                        | "update_application"
+                        | "record_event"
+                        | "save_company_research"
+                        | "checkpoint_run"
+                        | "begin_submission"
+                        | "begin_mail_archive"
+                        | "finish_submission"
+                        | "record_adapter_result"
+                );
+                let target = if left_out {
+                    &mut lifecycle
+                } else {
+                    &mut catalog
+                };
+                target.insert(
+                    name.into(),
+                    json!({
+                        "name":name,
+                        "description":description(name).or_else(||spec["description"].as_str()),
+                        "inputSchema":input,
+                        "annotations":{
+                            "readOnlyHint":read,
+                            "destructiveHint":destructive,
+                            "openWorldHint":false,
+                            "idempotentHint":name!="execute_batch"
+                        }
+                    }),
+                );
+            };
+            if source == "daily_update" {
+                for &(name, _, fields) in MAIL {
+                    let mut input = spec["inputSchema"].clone();
+                    let mut keys = vec!["run_id", "idempotency_key"];
+                    if name != "record_mail_review" {
+                        keys.extend(["plan_id", "expected_plan_sha256"])
+                    }
+                    keys.extend(fields);
+                    input["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|k, _| keys.contains(&k.as_str()));
+                    input["required"] = json!(keys);
+                    add(name, input);
+                }
+            } else {
+                add(public_name(source), spec["inputSchema"].clone())
             }
-        } else {
-            add(public_name(source), spec["inputSchema"].clone())
         }
-    }
-    for (batch, read) in [("query_batch", true), ("execute_batch", false)] {
-        if !catalog
-            .iter()
-            .any(|(n, s)| batchable(n) && s["annotations"]["readOnlyHint"] == read)
-        {
-            catalog.remove(batch);
+        let needs_run = |spec: &Value| {
+            spec["inputSchema"]["required"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == "run_id"))
+        };
+        if catalog.values().any(needs_run) {
+            catalog.append(&mut lifecycle);
         }
+        for (batch, read) in [("query_batch", true), ("execute_batch", false)] {
+            if !catalog
+                .iter()
+                .any(|(n, s)| batchable(n) && s["annotations"]["readOnlyHint"] == read)
+            {
+                catalog.remove(batch);
+            }
+        }
+        Ok(catalog)
     }
-    Ok(catalog)
 }
 
 pub(super) fn batchable(name: &str) -> bool {

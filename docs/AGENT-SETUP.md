@@ -97,6 +97,7 @@ fields, never the entire argument object. Calls commit separately.
 Launch with `jh mcp --query '?read_only=true&toolsets=workspace,runs'` or
 `jh mcp --read-only --toolsets workspace,runs`. Groups are workspace, runs,
 applications, inbox and notes. Selecting groups exposes their tools directly.
+Groups whose tools need a `run_id` also list `start_run`, `get_run` and `finish_run`.
 Use `--tool-profile full` for all enabled tools. Restart after changing workspace
 permissions. The engine rechecks permits when used. These filters narrow one
 host process. Access to the underlying Unix socket or CLI gives independent
@@ -107,5 +108,8 @@ the CLI operations `context_pack`, `daily_check`, `workflow_check` and
 `intake_note`. For CLI `daily_update`, use `record_mail_review`, `approve_archive`,
 `withdraw_archive`, `begin_mail_archive`, `record_archive_outcome` or
 `reconcile_archive` directly. Workflow operation values remain unchanged.
-Large records and artifacts use `next_offset` with the full file hash. Other results over 32 KiB return a truncation notice, except one-shot permits (up to 40,000 bytes plus envelope). Narrow reads or inspect saved
-state before continuing. Never repeat an uncertain action.
+Large records and artifacts use `next_offset` with the full file hash. `get_run` pages a long checkpoint: pass `checkpoint_page.next_offset` as
+`checkpoint_offset`. Other results over 32 KiB are shortened and marked
+`truncated`, with the cut lists and their totals in `omitted`. Batches keep
+every step's outcome. One-shot permits always arrive whole. Never repeat an
+uncertain external action.

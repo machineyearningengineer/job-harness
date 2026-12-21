@@ -4329,7 +4329,7 @@
             "direct_email",
             "recruiter_outreach"
           ],
-          "description": "How this application is sent: portal for an employer or ATS form, direct_email or recruiter_outreach for an email. It selects the permission flag and daily cap begin_submission enforces."
+          "description": "How this application is sent: portal for an employer or ATS form, direct_email or recruiter_outreach for an email. It selects the permission flag and daily cap that submission enforces."
         },
         "idempotency_key": {
           "type": "string",
@@ -7201,7 +7201,7 @@
             "direct_email",
             "recruiter_outreach"
           ],
-          "description": "How this application is sent: portal for an employer or ATS form, direct_email or recruiter_outreach for an email. It selects the permission flag and daily cap begin_submission enforces."
+          "description": "How this application is sent: portal for an employer or ATS form, direct_email or recruiter_outreach for an email. It selects the permission flag and daily cap that submission enforces."
         },
         "idempotency_key": {
           "type": "string",

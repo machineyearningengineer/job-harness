@@ -14,6 +14,7 @@ fn catalogs_and_calls() {
         &["--toolsets", "notes"],
         &["--toolsets", "inbox", "--deny-external-actions"],
         &["--toolsets", "applications"],
+        &["--toolsets", "inbox"],
         &["--query", "?read_only=true&toolsets=runs,workspace"],
         &["--tool-profile", "full", "--deny-external-actions"],
     ] {
@@ -87,7 +88,11 @@ fn exercise(flags: &[&str]) {
     let has = |name: &str| tools.iter().any(|t| t["name"] == name);
     assert_eq!(has("begin_mail_archive"), full);
     assert_eq!(has("begin_submission"), full);
-    assert_eq!(has("execute_batch"), !readonly && !flags.contains(&"inbox"));
+    let restricted = flags.contains(&"--deny-external-actions");
+    assert_eq!(
+        has("execute_batch"),
+        !readonly && !(restricted && flags.contains(&"inbox"))
+    );
     assert_eq!(has("get_workspace"), !flags.contains(&"--toolsets"));
     let instructions = init["result"]["instructions"].as_str().unwrap();
     for name in [
@@ -154,6 +159,8 @@ fn exercise(flags: &[&str]) {
             "execute_batch" => {
                 args = if flags.contains(&"applications") {
                     json!({"steps":[{"id":"one","tool":"rebuild_pipeline","arguments":{"idempotency_key":"batch"}}]})
+                } else if flags.contains(&"inbox") {
+                    json!({"steps":[{"id":"one","tool":"start_run","arguments":{"operation":"daily_update","scope":{},"user_request":"sample","idempotency_key":"batch"}}]})
                 } else {
                     json!({"steps":[{"id":"one","tool":"save_note","arguments":{"text":"sample","source_kind":"personal_notes","idempotency_key":"batch"}}]})
                 }
@@ -265,6 +272,79 @@ fn exercise(flags: &[&str]) {
     drop(input);
     let _ = child.kill();
     assert!(child.wait().is_ok());
+}
+
+#[test]
+fn invalid_filters_say_what_to_use() {
+    for (flags, expected) in [
+        (
+            ["--toolsets", "bogus"],
+            "Choose from workspace, applications",
+        ),
+        (["--query", "?read_only=1"], "read_only=true"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        job_harness_core::workspace::initialize(temp.path()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_job-harness"))
+            .arg("--root")
+            .arg(temp.path())
+            .arg("mcp")
+            .args(flags)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// A server that is down must not take the MCP server with it.
+#[cfg(unix)]
+#[test]
+fn a_remote_outage_still_initializes() {
+    let temp = tempfile::tempdir().unwrap();
+    // A copy outside the checkout, so development selection does not apply.
+    let installed = temp.path().join("job-harness");
+    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    let started = std::time::Instant::now();
+    let mut child = Command::new(&installed)
+        .arg("mcp")
+        .current_dir(temp.path())
+        .env("HOME", temp.path())
+        .env("XDG_CONFIG_HOME", temp.path())
+        .env(
+            "JOB_HARNESS_REMOTE_URL",
+            format!("unix:{}/none.sock", temp.path().display()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"outage","version":"1"}}})).unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+    )
+    .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let init: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "job-harness");
+    let list: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+    assert!(list["result"]["tools"].as_array().unwrap().len() > 10);
+    assert!(started.elapsed().as_secs() < 20);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 // Exercise the handler with schema-valid synthetic inputs. Missing records and

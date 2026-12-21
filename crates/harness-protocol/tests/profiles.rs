@@ -8,7 +8,7 @@ fn focused_profile_defers_specialized_tools_with_actionable_next_step() {
     workspace::initialize(temp.path()).unwrap();
     let specs = Value::Object(contracts::specs().clone());
     let server = McpServer::new(temp.path(), "focused", &specs).unwrap();
-    assert_eq!(FOCUSED_TOOLS.len(), 18);
+    assert_eq!(FOCUSED_TOOLS.len(), 19);
     assert!(contracts::specs().len() >= 30);
     assert_eq!(server.invoke("get_workspace", &json!({}))["ok"], true);
     let deferred = server.invoke("list_operations", &json!({}));
