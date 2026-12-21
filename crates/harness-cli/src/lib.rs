@@ -122,6 +122,8 @@ enum Command {
         /// Restrict tools to coordination without submission boundaries or tracking corrections.
         #[arg(long)]
         deny_external_actions: bool,
+        #[command(flatten)]
+        filters: job_harness_protocol::mcp::Filters,
     },
     /// Print host launch configuration. Contains paths, never credentials.
     Connect {
@@ -517,6 +519,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
             Command::Mcp {
                 tool_profile,
                 deny_external_actions,
+                filters,
             } => {
                 job_harness_protocol::mcp::serve(
                     job_harness_protocol::mcp::Backend::Remote(client),
@@ -524,6 +527,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
                     &Value::Object(contracts::specs().clone()),
                     deny_external_actions,
                     host::uploads_dir(),
+                    filters,
                 )
                 .await?;
                 Ok(None)
@@ -741,6 +745,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
         Command::Mcp {
             tool_profile,
             deny_external_actions,
+            filters,
         } => {
             job_harness_protocol::mcp::serve(
                 job_harness_protocol::mcp::Backend::Local(std::sync::Arc::new(Engine::open(
@@ -750,6 +755,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Option<Value>> {
                 &Value::Object(contracts::specs().clone()),
                 deny_external_actions,
                 host::uploads_dir(),
+                filters,
             )
             .await?;
             return Ok(None);

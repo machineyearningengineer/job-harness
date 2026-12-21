@@ -15,7 +15,9 @@ use std::{
     sync::Arc,
 };
 
-const INSTRUCTIONS: &str = "First call bootstrap once per session (do not re-read guides on simple follow-ups). Never read applications/pipeline.md or pipeline.json directly; use query_batch or read_record instead. For single-role stage moves or archiving, call update_application directly (it rebuilds the pipeline automatically; skip reconcile_tracker). Load other specialized schemas with inspect_tools(names=[...], include_schemas=true) and batch related local work. Canonical vacancy records and sourced answers control facts. A run or capability does not grant authority. Host connectors own browser, email, calendar and credentials. Freeze/reserve, begin once, submit externally once, finish with verified evidence. Never repeat a submitting or outcome_unknown attempt. These tools only mutate local records; they cannot submit forms, send mail or book meetings.";
+mod catalog;
+pub use catalog::{Filters, project, public_name};
+use harness_core::contracts;
 
 /// Where tool calls run: this process's ledger, or a `jh serve` (remote mode).
 #[derive(Clone)]
@@ -28,8 +30,7 @@ pub enum Backend {
 pub struct McpServer {
     backend: Backend,
     tools: Arc<Vec<Tool>>,
-    catalog: Arc<Vec<String>>,
-    focused: bool,
+    catalog: Arc<serde_json::Map<String, Value>>,
     coordination_only: bool,
     uploads: Option<PathBuf>,
 }
@@ -53,36 +54,47 @@ impl McpServer {
         specs: &Value,
         coordination_only: bool,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            matches!(profile, "focused" | "full"),
-            "Use focused or full tool profile."
-        );
-        let mut tools = Vec::new();
-        let mut catalog = Vec::new();
-        for (name, spec) in specs
-            .as_object()
-            .ok_or_else(|| anyhow::anyhow!("Tool catalog must be an object."))?
-        {
-            catalog.push(name.clone());
-            if profile == "focused" && !FOCUSED_TOOLS.contains(&name.as_str()) {
-                continue;
-            }
-            // Advertise only callable tools; batch child arguments are checked again at invocation.
-            if coordination_only
-                && !matches!(name.as_str(), "query_batch" | "execute_batch")
-                && !crate::coordination_call(name, &json!({}))
-            {
-                continue;
-            }
-            let mut entry = spec.clone();
-            entry["name"] = json!(name);
-            tools.push(serde_json::from_value(entry)?);
-        }
+        let boot = match &backend {
+            Backend::Local(engine) => engine.call("bootstrap", &json!({})),
+            Backend::Remote(_) => Value::Null,
+        };
+        Self::configured(
+            backend,
+            profile,
+            specs,
+            coordination_only,
+            &boot,
+            Filters::default(),
+        )
+    }
+    fn configured(
+        backend: Backend,
+        profile: &str,
+        specs: &Value,
+        coordination_only: bool,
+        boot: &Value,
+        filters: Filters,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(matches!(profile, "focused" | "full"), "Invalid profile");
+        let catalog = project(
+            specs,
+            &boot["data"]["settings"]["permissions"],
+            coordination_only,
+            &filters,
+        )?;
+        let tools = catalog
+            .iter()
+            .filter(|(name, _)| {
+                profile == "full"
+                    || filters.toolsets.is_some()
+                    || FOCUSED_TOOLS.contains(&name.as_str())
+            })
+            .map(|(_, spec)| serde_json::from_value(spec.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             backend,
             tools: Arc::new(tools),
             catalog: Arc::new(catalog),
-            focused: profile == "focused",
             coordination_only,
             uploads: None,
         })
@@ -103,28 +115,157 @@ impl McpServer {
         }
     }
 
+    fn advertised(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t.name == name)
+    }
+    fn inspect(&self, args: &Value) -> Value {
+        let schemas = args["include_schemas"] == true;
+        let mut rows = vec![];
+        let names: Vec<_> = match args["names"].as_array() {
+            Some(names) => names.iter().filter_map(Value::as_str).collect(),
+            None if schemas => return invalid("Specify names for schemas"),
+            None => self.catalog.keys().map(String::as_str).collect(),
+        };
+        for name in names {
+            let Some(spec) = self.catalog.get(name) else {
+                return invalid("Unavailable operation");
+            };
+            let read = spec["annotations"]["readOnlyHint"] == true;
+            let mut row = json!({"name":name,"description":spec["description"],"read_only":read});
+            if !self.advertised(name) {
+                row["via"] = json!(if read { "query_batch" } else { "execute_batch" });
+            }
+            if schemas {
+                row["inputSchema"] = spec["inputSchema"].clone();
+            }
+            rows.push(row);
+        }
+        json!({"schema_version":2,"ok":true,"data":{"tools":rows},"error":null,"next":[]})
+    }
     pub fn invoke(&self, name: &str, arguments: &Value) -> Value {
+        let Some(spec) = self.catalog.get(name) else {
+            if contracts::specs().contains_key(name) || self.coordination_only {
+                return crate::denied();
+            }
+            return json!({"schema_version":2,"ok":false,"data":null,"error":{"code":"unknown_tool","message":"Choose a listed tool."},"next":[]});
+        };
+        if !self.advertised(name) {
+            return deferred(name);
+        }
         if self.coordination_only && !crate::coordination_call(name, arguments) {
             return crate::denied();
         }
-        if self.focused && self.catalog.iter().any(|n| n == name) && !FOCUSED_TOOLS.contains(&name)
+        if let Err(e) = contracts::validate(&spec["inputSchema"], arguments) {
+            return invalid(&e.message);
+        }
+        if name == "inspect_tools" {
+            return bounded(self.inspect(arguments));
+        }
+        let mut args = arguments.clone();
+        if matches!(name, "query_batch" | "execute_batch") {
+            for step in args["steps"].as_array_mut().unwrap() {
+                let child = step["tool"].as_str().unwrap().to_owned();
+                let Some(child_spec) = self.catalog.get(&child) else {
+                    return crate::denied();
+                };
+                if matches!(
+                    child.as_str(),
+                    "inspect_tools"
+                        | "query_batch"
+                        | "execute_batch"
+                        | "begin_submission"
+                        | "begin_mail_archive"
+                ) || child_spec["annotations"]["readOnlyHint"] != (name == "query_batch")
+                {
+                    return invalid(
+                        "Use a direct call for permits and discovery. Keep reads and writes separate.",
+                    );
+                }
+                if !valid_step(&child_spec["inputSchema"], &step["arguments"], false) {
+                    return invalid("Check batch arguments against the child schema");
+                }
+                step["tool"] = json!(catalog::engine_args(&child, &mut step["arguments"]));
+            }
+        }
+        let engine_name = catalog::engine_args(name, &mut args);
+        let mut envelope = self.backend(&engine_name, &args);
+        if let (Some(dir), "prepare_application", true) =
+            (&self.uploads, name, envelope["ok"] == true)
         {
-            deferred(name)
-        } else {
-            let mut envelope = self.backend(name, arguments);
-            if let (Some(dir), "prepare_application", true) =
-                (&self.uploads, name, envelope["ok"] == true)
-            {
-                let cv = envelope["data"]["packet"]["cv"].clone();
-                let read = self.backend("read_artifact", &json!({"path":cv["path"]}));
-                match stage_upload(dir, &cv, &read["data"]) {
-                    Ok(file) => envelope["data"]["upload_file"] = json!(file),
-                    Err(e) => eprintln!("job-harness: CV not staged for upload: {e}"),
+            let cv = envelope["data"]["packet"]["cv"].clone();
+            let read = self.backend("read_artifact", &json!({"path":cv["path"]}));
+            match stage_upload(dir, &cv, &read["data"]) {
+                Ok(file) => envelope["data"]["upload_file"] = json!(file),
+                Err(e) => eprintln!("job-harness: CV not staged for upload: {e}"),
+            }
+        }
+        self.clean(&mut envelope);
+        bounded(envelope)
+    }
+    fn clean(&self, out: &mut Value) {
+        if let Some(data) = out.get_mut("data").and_then(Value::as_object_mut) {
+            data.remove("cli_fallback");
+            data.remove("ledger");
+            data.retain(|_, v| !v.is_null());
+            if let Some(rows) = data.get_mut("results").and_then(Value::as_array_mut) {
+                for row in rows {
+                    if row.get("result").is_some() {
+                        self.clean(&mut row["result"]);
+                    }
                 }
             }
-            envelope
+        }
+        if let Some(next) = out.get_mut("next").and_then(Value::as_array_mut) {
+            next.retain_mut(|hint| {
+                let Some(tool) = hint["tool"].as_str() else {
+                    return false;
+                };
+                let name = public_name(tool).to_owned();
+                if !self.advertised(&name) || name.ends_with("_batch") || name == "inspect_tools" {
+                    return false;
+                }
+                hint["tool"] = json!(name);
+                true
+            });
         }
     }
+}
+fn invalid(message: &str) -> Value {
+    json!({"schema_version":2,"ok":false,"data":null,"error":{"code":"invalid_arguments","message":message,"retryable":false},"next":[]})
+}
+// Resolve references in the engine only. Never let a reference replace the entire argument map.
+fn valid_step(schema: &Value, value: &Value, allow_ref: bool) -> bool {
+    if allow_ref && value.get("$ref").is_some() {
+        return value["$ref"].is_string() && value.as_object().unwrap().len() == 1;
+    }
+    if !value.to_string().contains(r#""$ref""#) {
+        return contracts::validate(schema, value).is_ok();
+    }
+    if let Some(branches) = schema["anyOf"].as_array() {
+        return branches.iter().any(|b| valid_step(b, value, allow_ref));
+    }
+    match value {
+        Value::Object(map) => {
+            schema["type"] == "object"
+                && schema["required"]
+                    .as_array()
+                    .is_none_or(|keys| keys.iter().all(|k| map.contains_key(k.as_str().unwrap())))
+                && map.iter().all(|(k, v)| match schema["properties"].get(k) {
+                    Some(child) => valid_step(child, v, true),
+                    None => schema["additionalProperties"] != false,
+                })
+        }
+        Value::Array(items) => {
+            schema["type"] == "array" && items.iter().all(|v| valid_step(&schema["items"], v, true))
+        }
+        _ => false,
+    }
+}
+fn bounded(out: Value) -> Value {
+    if out.to_string().len() <= 32768 {
+        return out;
+    }
+    json!({"schema_version":2,"ok":out["ok"],"data":{"truncated":true,"completed":out["data"]["completed"],"message":"Result exceeds 32 KiB. Narrow reads or inspect saved state. Never repeat a write or external action based on this response."},"error":if out["ok"]==true{Value::Null}else{json!({"code":"result_too_large","message":"Check saved state before continuing.","retryable":false})},"next":[]})
 }
 
 /// Copy a frozen packet CV to `<uploads>/<sha256>/<its source file name>`: the employer
@@ -170,7 +311,11 @@ impl ServerHandler for McpServer {
                 "job-harness",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions({
+ let mut text=String::from("Use sourced facts. Credentials and external actions stay with the host. Never repeat an uncertain action.");
+ for (name,hint) in [("get_workspace","Start with get_workspace once."),("inspect_tools","Use inspect_tools for available schemas."),("query_batch","Group reads in query_batch."),("execute_batch","Use execute_batch for ordered writes."),("begin_submission","Call begin_submission once immediately before submitting.")]{if self.advertised(name){text.push(' ');text.push_str(hint);}}
+ text
+ })
     }
 
     async fn list_tools(
@@ -222,11 +367,18 @@ pub async fn serve(
     specs: &Value,
     coordination_only: bool,
     uploads: Option<PathBuf>,
+    filters: Filters,
 ) -> anyhow::Result<()> {
-    let service = McpServer::with_backend(backend, profile, specs, coordination_only)?
-        .with_uploads(uploads)
-        .serve(rmcp::transport::stdio())
-        .await?;
+    let filters = filters.parse()?;
+    let boot = match &backend {
+        Backend::Local(engine) => engine.call("bootstrap", &json!({})),
+        Backend::Remote(client) => client.call("bootstrap", &json!({})).await,
+    };
+    let service =
+        McpServer::configured(backend, profile, specs, coordination_only, &boot, filters)?
+            .with_uploads(uploads)
+            .serve(rmcp::transport::stdio())
+            .await?;
     service.waiting().await?;
     Ok(())
 }

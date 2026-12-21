@@ -1220,6 +1220,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64",
+ "clap",
  "futures-util",
  "http-body-util",
  "job-harness-core",

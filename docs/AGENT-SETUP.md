@@ -85,3 +85,27 @@ Check that `boot.data.clock` matches the user's timezone, `boot.data.daily_budge
 For a backup, or to use the workspace on another computer or server, ask for the URL of an **empty private** git repository (never create a public one) and run `jh sync --remote URL` once, then `jh sync`. Use the workspace on one computer at a time; see [Backup and moving](BACKUP.md).
 
 Tell the user what you set up, then ask what to start with (finding roles, reviewing the inbox, preparing for an interview).
+
+### Narrow the stdio MCP catalog
+
+Start with `get_workspace` (CLI `bootstrap`). Use `find_application` for stage
+filters and `search_workspace` for text. Ask `inspect_tools` for named schemas.
+A `via` field identifies operations available inside a batch. Keep reads in
+`query_batch` and writes in `execute_batch`. Pass references as individual
+fields, never the entire argument object. Calls commit separately.
+
+Launch with `jh mcp --query '?read_only=true&toolsets=workspace,runs'` or
+`jh mcp --read-only --toolsets workspace,runs`. Groups are workspace, runs,
+applications, inbox and notes. Selecting groups exposes their tools directly.
+Use `--tool-profile full` for all enabled tools. Restart after changing workspace
+permissions. The engine rechecks permits when used. These filters narrow one
+host process. Access to the underlying Unix socket or CLI gives independent
+workspace access. Keep credentials in the host.
+
+MCP uses `build_context`, `check_inbox`, `check_workflow` and `save_note` for
+the CLI operations `context_pack`, `daily_check`, `workflow_check` and
+`intake_note`. For CLI `daily_update`, use `record_mail_review`, `approve_archive`,
+`withdraw_archive`, `begin_mail_archive`, `record_archive_outcome` or
+`reconcile_archive` directly. Workflow operation values remain unchanged.
+Results over 32 KiB return a truncation notice. Narrow reads or inspect saved
+state before continuing. Never repeat an uncertain action.

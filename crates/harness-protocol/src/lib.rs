@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const FOCUSED_TOOLS: &[&str] = &[
-    "bootstrap",
+    "get_workspace",
+    "find_application",
+    "search_workspace",
     "inspect_tools",
     "read_record",
     "query_batch",
