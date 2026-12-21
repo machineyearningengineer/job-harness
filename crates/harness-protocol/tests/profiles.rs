@@ -8,10 +8,10 @@ fn focused_profile_defers_specialized_tools_with_actionable_next_step() {
     workspace::initialize(temp.path()).unwrap();
     let specs = Value::Object(contracts::specs().clone());
     let server = McpServer::new(temp.path(), "focused", &specs).unwrap();
-    assert_eq!(FOCUSED_TOOLS.len(), 15);
+    assert_eq!(FOCUSED_TOOLS.len(), 18);
     assert!(contracts::specs().len() >= 30);
-    assert_eq!(server.invoke("bootstrap", &json!({}))["ok"], true);
-    let deferred = server.invoke("find_application", &json!({}));
+    assert_eq!(server.invoke("get_workspace", &json!({}))["ok"], true);
+    let deferred = server.invoke("list_operations", &json!({}));
     assert_eq!(deferred["error"]["code"], "deferred_tool");
     assert_eq!(deferred["next"][0]["tool"], "inspect_tools");
     assert_eq!(
@@ -19,13 +19,13 @@ fn focused_profile_defers_specialized_tools_with_actionable_next_step() {
         "unknown_tool"
     );
     let full = McpServer::new(temp.path(), "full", &specs).unwrap();
-    assert_eq!(full.invoke("find_application", &json!({}))["ok"], true);
+    assert_eq!(full.invoke("list_operations", &json!({}))["ok"], true);
     let restricted = McpServer::with_policy(temp.path(), "full", &specs, true).unwrap();
     assert!(rmcp::ServerHandler::get_tool(&restricted, "begin_submission").is_none());
-    assert!(rmcp::ServerHandler::get_tool(&server, "begin_mail_archive").is_some());
+    assert!(rmcp::ServerHandler::get_tool(&server, "begin_mail_archive").is_none());
     assert_eq!(
         server.invoke("begin_mail_archive", &json!({}))["error"]["code"],
-        "invalid_arguments"
+        "tool_denied"
     );
     assert!(rmcp::ServerHandler::get_tool(&restricted, "begin_mail_archive").is_none());
     assert!(rmcp::ServerHandler::get_tool(&restricted, "accept_note").is_none());
@@ -73,8 +73,8 @@ async fn remote_backend_applies_the_same_profile_through_jh_serve() {
     let server = McpServer::with_backend(Backend::Remote(client), "focused", &specs, true).unwrap();
     let (boot, deferred, denied) = tokio::task::spawn_blocking(move || {
         (
-            server.invoke("bootstrap", &json!({})),
-            server.invoke("find_application", &json!({})),
+            server.invoke("get_workspace", &json!({})),
+            server.invoke("list_operations", &json!({})),
             server.invoke("begin_submission", &json!({})),
         )
     })
@@ -83,4 +83,45 @@ async fn remote_backend_applies_the_same_profile_through_jh_serve() {
     assert_eq!(boot["ok"], true, "{boot}");
     assert_eq!(deferred["error"]["code"], "deferred_tool");
     assert_eq!(denied["error"]["code"], "tool_denied");
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_inputs_never_dispatch_to_remote() {
+    use job_harness_protocol::{mcp::Backend, remote::Client};
+    // No Tokio runtime or socket. Any backend call would panic at Handle::current.
+    let remote = Client::new("unix:/unused/job-harness-test.sock").unwrap();
+    let server = McpServer::with_backend(
+        Backend::Remote(remote),
+        "full",
+        &Value::Object(contracts::specs().clone()),
+        false,
+    )
+    .unwrap();
+    for name in contracts::specs().keys() {
+        let result = server.invoke(
+            job_harness_protocol::mcp::public_name(name),
+            &json!({"unexpected":true}),
+        );
+        assert_ne!(result["ok"], true);
+    }
+    let result=server.invoke("execute_batch",&json!({"steps":[{"id":"one","tool":"save_note","arguments":{"text":"x","source_kind":"personal_notes","idempotency_key":"a"}},{"id":"two","tool":"rebuild_pipeline","arguments":{"idempotency_key":{"$ref":"one.data.note_id"},"bad":true}}]}));
+    assert_eq!(result["error"]["code"], "invalid_arguments");
+}
+
+#[test]
+fn focused_discovery_requires_a_callable_route() {
+    let temp = tempfile::tempdir().unwrap();
+    workspace::initialize(temp.path()).unwrap();
+    let mut specs = contracts::specs().clone();
+    specs.remove("query_batch");
+    let server = McpServer::new(temp.path(), "focused", &Value::Object(specs)).unwrap();
+    let tools = server.invoke("inspect_tools", &json!({}));
+    assert!(
+        !tools["data"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "list_operations" || t["via"] == "query_batch")
+    );
 }

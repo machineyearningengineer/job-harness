@@ -121,7 +121,7 @@ impl Installed {
         }
         Ok(result)
     }
-    async fn mcp(&self, root: &Path, profile: &str, specs: &Value) -> Result<()> {
+    async fn mcp(&self, root: &Path, profile: &str, specs: &Value) -> Result<usize> {
         let mut command = self.command(root, &["mcp", "--tool-profile", profile]);
         command.stderr(Stdio::null());
         let transport = TokioChildProcess::new(command)?;
@@ -148,19 +148,19 @@ impl Installed {
                 catalog.next_cursor.is_none(),
                 "Artifact verifier expects a bounded complete catalog"
             );
-            let expected: BTreeSet<String> = if profile == "focused" {
-                job_harness_protocol::FOCUSED_TOOLS
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect()
-            } else {
-                specs
-                    .as_object()
-                    .context("Native catalog must be an object")?
-                    .keys()
-                    .cloned()
-                    .collect()
-            };
+            let projected = job_harness_protocol::mcp::project(
+                specs,
+                &Value::Null,
+                false,
+                &Default::default(),
+            )?;
+            let expected: BTreeSet<String> = projected
+                .keys()
+                .filter(|n| {
+                    profile == "full" || job_harness_protocol::FOCUSED_TOOLS.contains(&n.as_str())
+                })
+                .cloned()
+                .collect();
             let actual: BTreeSet<String> = catalog
                 .tools
                 .iter()
@@ -174,15 +174,15 @@ impl Installed {
                 let tool = serde_json::to_value(tool)?;
                 let name = tool["name"].as_str().context("MCP tool name missing")?;
                 ensure!(
-                    tool["inputSchema"] == specs[name]["inputSchema"]
-                        && tool["outputSchema"] == specs[name]["outputSchema"],
+                    tool["inputSchema"] == projected[name]["inputSchema"]
+                        && tool.get("outputSchema").is_none(),
                     "MCP advertised schemas differ: {name}"
                 );
             }
             let result = timeout(
                 MCP_TIMEOUT,
                 service.call_tool(
-                    CallToolRequestParams::new("bootstrap").with_arguments(Default::default()),
+                    CallToolRequestParams::new("get_workspace").with_arguments(Default::default()),
                 ),
             )
             .await
@@ -195,7 +195,18 @@ impl Installed {
                 structured["schema_version"] == 2 && structured["ok"] == true,
                 "MCP bootstrap envelope failed"
             );
-            job_harness_core::contracts::validate(&specs["bootstrap"]["outputSchema"], structured)?;
+            let mut output = specs["bootstrap"]["outputSchema"].clone();
+            let data = &mut output["properties"]["data"]["anyOf"][0];
+            data["required"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|k| !matches!(k.as_str(), Some("ledger" | "cli_fallback" | "plan")));
+            ensure!(
+                structured["data"].get("ledger").is_none()
+                    && structured["data"].get("cli_fallback").is_none(),
+                "MCP leaked host paths"
+            );
+            job_harness_core::contracts::validate(&output, structured)?;
             let text = serde_json::to_value(&result)?;
             let text: Value = serde_json::from_str(
                 text["content"][0]["text"]
@@ -206,7 +217,7 @@ impl Installed {
                 text == *structured,
                 "MCP text and structured results differ"
             );
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(actual.len())
         }
         .await;
         timeout(Duration::from_secs(5), service.cancel())
@@ -608,8 +619,9 @@ pub async fn verify(binary: &Path) -> Result<Value> {
         "Restored bootstrap record count differs"
     );
     checks.push("private bundle transfer preserves CV, source, document and vacancy bytes");
+    let mut counts = vec![];
     for profile in ["focused", "full"] {
-        installed.mcp(&root, profile, &specs).await?;
+        counts.push(installed.mcp(&root, profile, &specs).await?);
         checks.push(if profile == "focused" {
             "official MCP client: focused initialize, advertised tools and bootstrap"
         } else {
@@ -624,7 +636,7 @@ pub async fn verify(binary: &Path) -> Result<Value> {
     );
     checks.push("parent HOME and host-settings environment unchanged");
     Ok(
-        json!({"ok":true,"task":"package","version":version,"checks":checks,"focused_tools":job_harness_protocol::FOCUSED_TOOLS.len(),"full_tools":specs.as_object().map_or(0, serde_json::Map::len),"private_data_used":false}),
+        json!({"ok":true,"task":"package","version":version,"checks":checks,"focused_tools":counts[0],"full_tools":counts[1],"private_data_used":false}),
     )
 }
 pub async fn verify_component(

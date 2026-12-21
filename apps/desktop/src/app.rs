@@ -12168,11 +12168,11 @@ impl JobHarnessApp {
                             };
                             let setup_prompt = match local_root {
                                 Some(root) => format!(
-                                    "Connect the Job Harness Career Ledger MCP server for `{}` using `jh --root {} connect mcp`, then verify with `bootstrap`.",
+                                    "Connect the Job Harness Career Ledger MCP server for `{}` using `jh --root {} connect mcp`, then verify with `get_workspace`.",
                                     root.display(),
                                     root.display()
                                 ),
-                                None => "Connect the Job Harness Career Ledger MCP server using `jh connect mcp`, then verify with `bootstrap`.".to_owned(),
+                                None => "Connect the Job Harness Career Ledger MCP server using `jh connect mcp`, then verify with `get_workspace`.".to_owned(),
                             };
                             let web_search_access = match evaluate_capability(
                                 &self.mcp_servers,

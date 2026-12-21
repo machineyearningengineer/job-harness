@@ -17,7 +17,7 @@ Check flags `--observations`, `--source-sha256`, `--offset` and `--limit` are op
 
 For a fresh read-only host check without saving a file first, supply the complete snapshot in the JSON argument `mail_observations`. Use either inline observations or `mail_observations_path`, never both. Inline input is checked in memory and not retained. To record it later, deliberately save the sanitized snapshot under an allowed workspace path and recheck that file's byte hash before `record_review`; an inline object's hash is not interchangeable with differently formatted JSON file bytes.
 
-Inspect exact inputs with `jh schemas daily_check` and `jh schemas daily_update`. In focused MCP, load these with `inspect_tools`; the calls behave the same as the CLI. Bootstrap the matching operation and read `.agents/skills/career-daily-review/SKILL.md` through `read_record`.
+Inspect exact inputs with `jh schemas daily_check` and `jh schemas daily_update`. On MCP use `inspect_tools` for `check_inbox`, `record_mail_review`, `approve_archive`, `withdraw_archive`, `begin_mail_archive`, `record_archive_outcome` or `reconcile_archive` as available. Omit the CLI `action` field. Bootstrap the matching operation and read `.agents/skills/career-daily-review/SKILL.md` through `read_record`.
 
 Try the [fictional rehearsal](../../examples/daily-review/README.md). It records two supplied messages in a new external workspace and archives nothing. Existing valid workspaces can be selected without resetting them; missing daily routes in an older workflow configuration use embedded defaults.
 
@@ -82,7 +82,7 @@ Approval fields preserve the host's supplied attribution; they do not authentica
 
 Retain source and plan identities, original labels, action IDs and verified resulting labels. Record a timeout or uncertain response as unknown and inspect the host before retrying. Recording a local plan, approving it or opening a connection does not prove an archive occurred. No email reply, interview booking or new application is part of this operation.
 
-Use a bounded `daily_update` or `tidy_inbox` run and a distinct idempotency key for each different action. The `daily_update` action selects the local step:
+Use a bounded `daily_update` or `tidy_inbox` run and a distinct idempotency key for each different action. The CLI `daily_update` action selects the local step:
 
 | Action | What it records or allows |
 |---|---|
@@ -93,7 +93,7 @@ Use a bounded `daily_update` or `tidy_inbox` run and a distinct idempotency key 
 | `record_archive_outcome` | Saves each action's observed outcome, message IDs, resulting labels and evidence after the host acts. |
 | `reconcile_archive` | Resolves an uncertain action from subsequent host evidence; it does not grant another blind archive attempt. |
 
-For `record_review`, supply `action`, `run_id`, `idempotency_key`, `mail_observations_path` and `expected_source_sha256`. Approval supplies the same action/run/key identity plus `plan_id`, `expected_plan_sha256`, selected action IDs and human approval attribution. Beginning also supplies fresh observation path/hash. In focused MCP, call the separately advertised `begin_mail_archive` tool directly with those begin fields and no `action` field. CLI/full-profile `daily_update` with `action=begin_archive` uses the same boundary. Neither begin form may run in a batch. Outcome recording supplies `plan_id` and `results`, each with `action_id`, `outcome` (`archived`, `failed` or `outcome_unknown`), `observed_message_ids`, `observed_labels` keyed by message ID and evidence links/paths. Read the current schemas before composing a batch; use identities returned by previous results, not guessed IDs.
+For `record_review`, supply `action`, `run_id`, `idempotency_key`, `mail_observations_path` and `expected_source_sha256`. Approval supplies the same action/run/key identity plus `plan_id`, `expected_plan_sha256`, selected action IDs and human approval attribution. Beginning also supplies fresh observation path/hash. On MCP, call the separately advertised `begin_mail_archive` tool directly with those begin fields and no `action` field. CLI `daily_update` with `action=begin_archive` uses the same boundary. Neither begin form may run in a batch. Outcome recording supplies `plan_id` and `results`, each with `action_id`, `outcome` (`archived`, `failed` or `outcome_unknown`), `observed_message_ids`, `observed_labels` keyed by message ID and evidence links/paths. Read the current schemas before composing a batch; use identities returned by previous results, not guessed IDs.
 
 `daily_check` returns the supplied/saved source identity in `data.observations` and its proposed `data.archive_plan`. `record_review` preserves that plan and returns its `plan_id`/`plan_sha256` for subsequent selection. In a batch, references include the envelope's `data`, such as `check.data.observations.sha256` and `run.data.run_id`. A recorded plan is still unapproved; its proposed action IDs are not permits. The five-minute fresh-read requirement applies to beginning an archive, not to retaining an accurately dated historical review.
 
