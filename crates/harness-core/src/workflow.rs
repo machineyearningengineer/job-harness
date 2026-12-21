@@ -131,7 +131,17 @@ pub fn coverage(data: &Value) -> Result<Value> {
         json!({"complete":complete,"coverage":c,"missing":gaps,"authority":"observed_scope_only","next":"Never claim all mail/roles were checked beyond this recorded period and exclusions."}),
     )
 }
+/// The application records mail is matched against, built on first use.
+pub(crate) type Records<'a> =
+    std::cell::LazyCell<Result<Vec<Value>>, Box<dyn Fn() -> Result<Vec<Value>> + 'a>>;
+pub(crate) fn records(root: &Path) -> Records<'_> {
+    Records::new(Box::new(|| Ok(crate::pipeline::build(root)?.records)))
+}
 pub fn mail(root: &Path, data: &Value) -> Result<Value> {
+    mail_with(root, data, &records(root))
+}
+/// Share `records` when checking many messages: building them reads every application.
+pub(crate) fn mail_with(root: &Path, data: &Value, records: &Records) -> Result<Value> {
     let m: Mail = parsed(data)?;
     required(&[&m.provider, &m.thread_id, &m.observed_at])?;
     if m.message_ids.is_empty() || m.message_ids.len() > 1000 || m.candidate_records.len() > 100 {
@@ -167,7 +177,9 @@ pub fn mail(root: &Path, data: &Value) -> Result<Value> {
             "Request identities must be unique observed message IDs",
         ));
     }
-    let records = crate::pipeline::build(root)?.records;
+    let records = (**records)
+        .as_ref()
+        .map_err(|e| HarnessError::new(e.code.clone(), e.message.clone()))?;
     let supplied_url = m
         .vacancy_url
         .as_deref()
