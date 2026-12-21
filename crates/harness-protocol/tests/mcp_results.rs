@@ -73,14 +73,18 @@ fn large_batches_return_every_step() {
 }
 
 /// Follow next_offset to the end, as an agent does.
-fn walk(read: &dyn Fn(u64) -> Value, list: &str, id: &str) -> Vec<String> {
+fn walk(read: &dyn Fn(u64) -> Value, limit: usize, list: &str, id: &str) -> Vec<String> {
     let (mut seen, mut offset) = (vec![], 0);
     loop {
         let data = read(offset);
         let rows = data[list].as_array().unwrap();
         seen.extend(rows.iter().map(|r| r[id].as_str().unwrap().to_owned()));
         if offset == 0 {
-            assert!(rows.len() < 50, "{list}: {} bytes", data.to_string().len());
+            assert!(
+                rows.len() < limit,
+                "{list}: {} bytes",
+                data.to_string().len()
+            );
         }
         match data["page"]["next_offset"].as_u64() {
             Some(next) => {
@@ -121,17 +125,17 @@ fn shortened_pages_continue_without_losing_rows() {
         out["results"][1]["result"]["data"].clone()
     };
     for read in [&direct as &dyn Fn(u64) -> Value, &batched] {
-        let seen = walk(read, "matches", "record_path");
+        let seen = walk(read, 50, "matches", "record_path");
         assert_eq!(seen.len(), 60);
         assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 60);
     }
 
     // The inbox also keeps archive targets matched to the messages it displays.
-    let ids: Vec<_> = (0..60)
-        .map(|i| format!("m{i:02}-{}", "x".repeat(150)))
+    let ids: Vec<_> = (0..30)
+        .map(|i| format!("m{i:02}-{}", "x".repeat(300)))
         .collect();
     let (path, _) = mail(dir.path(), "inbox", &ids);
-    let args = |offset: u64| json!({"mail_observations_path":path,"limit":50,"offset":offset});
+    let args = |offset: u64| json!({"mail_observations_path":path,"limit":25,"offset":offset});
     let check = |data: Value| {
         let shown = data["communications"].as_array().unwrap();
         for action in data["archive_plan"]["actions"].as_array().unwrap() {
@@ -147,9 +151,9 @@ fn shortened_pages_continue_without_losing_rows() {
         check(out["results"][0]["result"]["data"].clone())
     };
     for read in [&direct as &dyn Fn(u64) -> Value, &batched] {
-        let seen = walk(read, "communications", "message_id");
-        assert_eq!(seen.len(), 60);
-        assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 60);
+        let seen = walk(read, 25, "communications", "message_id");
+        assert_eq!(seen.len(), 30);
+        assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 30);
     }
 }
 
