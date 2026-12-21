@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 — Smaller, scoped MCP catalogs
+
+- Agents can look up applications, search the workspace and read files directly. A fresh workspace advertises 16 tools, with about 69% fewer catalog bytes.
+- Limit a session with `jh mcp --read-only` or `--toolsets workspace,runs`. Discovery and batch calls respect the same limits. Restart the MCP server after changing permit settings.
+- **MCP client migration**. Start with `get_workspace`, use `query_batch` for reads and `execute_batch` for writes, and replace `daily_update` with the individual mail tools. CLI names are unchanged.
+- Read large records and artifacts in pages using `next_offset`. Oversized results flag truncation. One-shot permits remain available in the original response.
+
 ## 0.7.1 — Apply runs that don't stall
 
 - **CAPTCHAs never block a run:** a verification check no longer pauses the shared browser. The agent sets the role aside (`update_application` with `blocked: captcha` and `blocked_url`), its reservation is freed, and it waits in `review_queue` for you.
