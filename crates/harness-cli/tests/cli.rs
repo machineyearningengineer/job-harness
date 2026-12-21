@@ -926,22 +926,29 @@ fn captcha_is_set_aside_and_the_run_applies_to_the_next_role() {
     let mut stdin = mcp.stdin.take().unwrap();
     writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"browser_handoff","arguments":{"epoch":"e","purpose":"verification","wait":true}}})).unwrap();
     writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_status","arguments":{}}})).unwrap();
+    // Relay's names since #59.
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hand_off","arguments":{"epoch":"e","purpose":"verification"}}})).unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_status","arguments":{}}})).unwrap();
     drop(stdin);
     let lines: Vec<Value> = std::io::BufReader::new(mcp.stdout.take().unwrap())
         .lines()
         .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
         .collect();
     assert!(mcp.wait().unwrap().success());
-    let refused = lines.iter().find(|l| l["id"] == 1).unwrap();
-    assert_eq!(refused["result"]["isError"], true);
-    assert!(
-        lines.iter().all(|l| l["got"]["id"] != 1),
-        "Relay never sees it"
-    );
-    assert!(
-        lines.iter().any(|l| l["got"]["id"] == 2),
-        "other calls pass"
-    );
+    for id in [1, 3] {
+        let refused = lines.iter().find(|l| l["id"] == id).unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(
+            lines.iter().all(|l| l["got"]["id"] != id),
+            "Relay never sees it"
+        );
+    }
+    for id in [2, 4] {
+        assert!(
+            lines.iter().any(|l| l["got"]["id"] == id),
+            "other calls pass"
+        );
+    }
 
     // Set aside as told: the reservation is freed and the role queued with its URL.
     let blocked = "https://jobs.example.invalid/alpha/1/apply?step=verify";

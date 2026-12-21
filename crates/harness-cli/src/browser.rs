@@ -289,14 +289,39 @@ impl Browser {
 }
 const SET_ASIDE: &str = "Not handed off. A run never solves or waits on a CAPTCHA or other verification: a pause would hold this browser from every later role. Set the role aside: if begin_submission ran for it, call finish_submission with outcome outcome_unknown first. Then call update_application with tracking {\"blocked\":\"captcha\",\"blocked_url\":\"<this page's URL>\",\"next_action\":\"Clear the CAPTCHA, then reconcile and apply\"}, which frees its reservation and queues it for later. Then go on to the next role in this browser.";
 
+const NO_WORKFLOW: &str = "Not run. A workflow's handoff always waits and names no purpose, so it could hold this browser on a CAPTCHA. Use the individual browser tools instead, and hand_off with purpose authentication or question for a human step.";
+
+/// Relay's tool names by version: browser_handoff before Relay #59 renamed its tools,
+/// hand_off after, and either behind a gateway such as latch as <route>__hand_off. Compare
+/// letters and digits only, so a spelling not listed here still matches.
+fn relay_tool(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// Owen's policy, on every agent's only route to the browser: a verification handoff
-/// never reaches Relay, so nothing pauses or parks. Everything else passes unchanged.
+/// never reaches Relay, so nothing pauses or parks. A workflow script can hand off too,
+/// always waiting and with no purpose, and can build that call at run time, so no
+/// workflow reaches Relay either. Everything else passes unchanged.
 fn set_aside(line: &[u8]) -> Option<Value> {
     let msg: Value = serde_json::from_slice(line).ok()?;
-    (msg["method"] == "tools/call"
-        && msg["params"]["name"] == "browser_handoff"
-        && msg["params"]["arguments"]["purpose"] == "verification")
-        .then(|| json!({"jsonrpc":"2.0","id":msg["id"],"result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":SET_ASIDE}]}}))
+    if msg["method"] != "tools/call" {
+        return None;
+    }
+    let name = relay_tool(msg["params"]["name"].as_str().unwrap_or_default());
+    let text =
+        if name.ends_with("handoff") && msg["params"]["arguments"]["purpose"] == "verification" {
+            SET_ASIDE
+        } else if name.ends_with("runworkflow") || name.ends_with("browserrun") {
+            NO_WORKFLOW
+        } else {
+            return None;
+        };
+    Some(
+        json!({"jsonrpc":"2.0","id":msg["id"],"result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":text}]}}),
+    )
 }
 
 fn mcp(mut cmd: Command) -> anyhow::Result<()> {
@@ -366,25 +391,27 @@ fn watch(
         "{}",
         json!({"jsonrpc":"2.0","id":1,"method":"events/stream","params":{"name":"browser.control","cursor":null}})
     )?;
+    // Relay renamed browser_status to get_status. Ask by the new name, then the old.
+    let status = |id: u8, name: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}});
     let mut paused = false;
     for line in reader.lines() {
         let msg: Value = serde_json::from_str(&line?)?;
         if msg.get("error").is_some() || msg["result"]["isError"] == true {
+            if msg["id"] == 2 {
+                writeln!(input, "{}", status(3, "browser_status"))?;
+                continue;
+            }
             anyhow::bail!("Browser Relay events unavailable. Check the session and Relay version.")
         }
         let data = match msg["method"].as_str() {
             Some("notifications/events/active") => {
-                writeln!(
-                    input,
-                    "{}",
-                    json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_status","arguments":{}}})
-                )?;
+                writeln!(input, "{}", status(2, "get_status"))?;
                 continue;
             }
             Some("notifications/events/event") if msg["params"]["name"] == "browser.control" => {
                 msg["params"]["data"].clone()
             }
-            None if msg["id"] == 2 => serde_json::from_str(
+            None if msg["id"] == 2 || msg["id"] == 3 => serde_json::from_str(
                 msg["result"]["content"][0]["text"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("Missing browser status"))?,
@@ -502,17 +529,38 @@ mod tests {
     }
     #[test]
     fn verification_handoff_is_set_aside_and_never_reaches_relay() {
-        let call = |args: Value| {
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_handoff","arguments":args,"_meta":{"org.job-harness/acp-session":"t"}}}).to_string()
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":{"org.job-harness/acp-session":"t"}}}).to_string()
         };
-        let lines = [
-            call(json!({"epoch":"e","purpose":"verification","wait":true})),
-            call(json!({"epoch":"e","purpose":"verification"})),
-            call(json!({"epoch":"e","purpose":"authentication","wait":true})),
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"browser_click","arguments":{"purpose":"verification"}}}).to_string(),
-        ]
-        .join("\n")
-            + "\n";
+        // Relay before and after #59, and both behind a latch route.
+        let names = [
+            "browser_handoff",
+            "hand_off",
+            "relay__hand_off",
+            "relay__browser_handoff",
+        ];
+        let mut lines = vec![];
+        for name in names {
+            lines.push(call(
+                name,
+                json!({"epoch":"e","purpose":"verification","wait":true}),
+            ));
+            lines.push(call(name, json!({"epoch":"e","purpose":"verification"})));
+            lines.push(call(
+                name,
+                json!({"epoch":"e","purpose":"authentication","wait":true}),
+            ));
+        }
+        for name in ["run_workflow", "browser_run", "relay__run_workflow"] {
+            lines.push(call(
+                name,
+                json!({"source":"return browser(\"hand\"..\"off\")"}),
+            ));
+        }
+        for name in ["browser_click", "click_element"] {
+            lines.push(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":name,"arguments":{"purpose":"verification"}}}).to_string());
+        }
+        let lines = lines.join("\n") + "\n";
         let mut relay = Vec::new();
         let agent = std::sync::Mutex::new(Vec::new());
         filter(lines.as_bytes(), &mut relay, &agent).unwrap();
@@ -521,22 +569,93 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(replies.len(), 2);
+        assert_eq!(replies.len(), 2 * names.len() + 3);
         assert!(
             replies
                 .iter()
                 .all(|r| r["id"] == 7 && r["result"]["isError"] == true)
         );
-        assert!(
-            replies[0]["result"]["content"][0]["text"]
+        let text = |r: &Value| {
+            r["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("\"blocked\":\"captcha\"")
+                .to_owned()
+        };
+        assert!(
+            replies[..2 * names.len()]
+                .iter()
+                .all(|r| text(r) == SET_ASIDE)
         );
-        let passed = String::from_utf8(relay).unwrap();
-        assert_eq!(passed.lines().count(), 2);
-        assert!(passed.contains("authentication") && passed.contains("browser_click"));
-        assert!(passed.contains("org.job-harness/acp-session"));
+        assert!(text(&replies[0]).contains("\"blocked\":\"captcha\""));
+        assert!(
+            replies[2 * names.len()..]
+                .iter()
+                .all(|r| text(r) == NO_WORKFLOW)
+        );
+        let passed: Vec<Value> = String::from_utf8(relay)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let passed_names: Vec<&str> = passed
+            .iter()
+            .map(|m| m["params"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            passed_names,
+            [names.as_slice(), &["browser_click", "click_element"]].concat()
+        );
+        assert!(
+            passed[..names.len()]
+                .iter()
+                .all(|m| m["params"]["arguments"]["purpose"] == "authentication"
+                    && m["params"]["_meta"]["org.job-harness/acp-session"] == "t")
+        );
+    }
+    #[test]
+    fn watch_reads_status_by_new_then_old_name() {
+        for (replies, asked) in [
+            (
+                vec![
+                    json!({"id":2,"result":{"content":[{"text":"{\"mode\":\"paused\",\"purpose\":\"question\"}"}]}}),
+                ],
+                vec!["get_status"],
+            ),
+            (
+                vec![
+                    json!({"id":2,"result":{"isError":true,"content":[{"text":"Invalid tool or arguments"}]}}),
+                    json!({"id":3,"result":{"content":[{"text":"{\"mode\":\"paused\",\"purpose\":\"question\"}"}]}}),
+                ],
+                vec!["get_status", "browser_status"],
+            ),
+        ] {
+            let lines = std::iter::once(json!({"method":"notifications/events/active"}))
+                .chain(replies)
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let (mut sent, mut messages) = (Vec::new(), vec![]);
+            assert!(watch(lines.as_bytes(), &mut sent, |s| messages.push(s.to_owned())).is_err());
+            assert_eq!(messages, ["An answer is needed"]);
+            let calls: Vec<String> = String::from_utf8(sent)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .filter(|m| m["method"] == "tools/call")
+                .map(|m| m["params"]["name"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(calls, asked);
+        }
+        // Neither name: the watcher stops rather than watch blind.
+        let lines = [
+            json!({"method":"notifications/events/active"}),
+            json!({"id":2,"result":{"isError":true}}),
+            json!({"id":3,"result":{"isError":true}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let err = watch(lines.as_bytes(), &mut Vec::new(), |_| {}).unwrap_err();
+        assert!(err.to_string().contains("events unavailable"));
     }
     #[test]
     fn notify_once_per_pause_without_page_data() {
