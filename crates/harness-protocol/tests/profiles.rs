@@ -8,7 +8,7 @@ fn focused_profile_defers_specialized_tools_with_actionable_next_step() {
     workspace::initialize(temp.path()).unwrap();
     let specs = Value::Object(contracts::specs().clone());
     let server = McpServer::new(temp.path(), "focused", &specs).unwrap();
-    assert_eq!(FOCUSED_TOOLS.len(), 17);
+    assert_eq!(FOCUSED_TOOLS.len(), 18);
     assert!(contracts::specs().len() >= 30);
     assert_eq!(server.invoke("get_workspace", &json!({}))["ok"], true);
     let deferred = server.invoke("list_operations", &json!({}));
@@ -83,4 +83,28 @@ async fn remote_backend_applies_the_same_profile_through_jh_serve() {
     assert_eq!(boot["ok"], true, "{boot}");
     assert_eq!(deferred["error"]["code"], "deferred_tool");
     assert_eq!(denied["error"]["code"], "tool_denied");
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_inputs_never_dispatch_to_remote() {
+    use job_harness_protocol::{mcp::Backend, remote::Client};
+    // No Tokio runtime or socket. Any backend call would panic at Handle::current.
+    let remote = Client::new("unix:/unused/job-harness-test.sock").unwrap();
+    let server = McpServer::with_backend(
+        Backend::Remote(remote),
+        "full",
+        &Value::Object(contracts::specs().clone()),
+        false,
+    )
+    .unwrap();
+    for name in contracts::specs().keys() {
+        let result = server.invoke(
+            job_harness_protocol::mcp::public_name(name),
+            &json!({"unexpected":true}),
+        );
+        assert_ne!(result["ok"], true);
+    }
+    let result=server.invoke("execute_batch",&json!({"steps":[{"id":"one","tool":"save_note","arguments":{"text":"x","source_kind":"personal_notes","idempotency_key":"a"}},{"id":"two","tool":"rebuild_pipeline","arguments":{"idempotency_key":{"$ref":"one.data.note_id"},"bad":true}}]}));
+    assert_eq!(result["error"]["code"], "invalid_arguments");
 }

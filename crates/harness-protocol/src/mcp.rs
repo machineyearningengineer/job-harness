@@ -127,6 +127,7 @@ impl McpServer {
             None => self.catalog.keys().map(String::as_str).collect(),
         };
         for name in names {
+            let name = public_name(name);
             let Some(spec) = self.catalog.get(name) else {
                 return invalid("Unavailable operation");
             };
@@ -143,6 +144,9 @@ impl McpServer {
         json!({"schema_version":2,"ok":true,"data":{"tools":rows},"error":null,"next":[]})
     }
     pub fn invoke(&self, name: &str, arguments: &Value) -> Value {
+        bounded(self.dispatch(public_name(name), arguments))
+    }
+    fn dispatch(&self, name: &str, arguments: &Value) -> Value {
         let Some(spec) = self.catalog.get(name) else {
             if contracts::specs().contains_key(name) || self.coordination_only {
                 return crate::denied();
@@ -159,23 +163,18 @@ impl McpServer {
             return invalid(&e.message);
         }
         if name == "inspect_tools" {
-            return bounded(self.inspect(arguments));
+            return self.inspect(arguments);
         }
         let mut args = arguments.clone();
+        let mut children = vec![];
         if matches!(name, "query_batch" | "execute_batch") {
             for step in args["steps"].as_array_mut().unwrap() {
-                let child = step["tool"].as_str().unwrap().to_owned();
+                let child = public_name(step["tool"].as_str().unwrap()).to_owned();
                 let Some(child_spec) = self.catalog.get(&child) else {
                     return crate::denied();
                 };
-                if matches!(
-                    child.as_str(),
-                    "inspect_tools"
-                        | "query_batch"
-                        | "execute_batch"
-                        | "begin_submission"
-                        | "begin_mail_archive"
-                ) || child_spec["annotations"]["readOnlyHint"] != (name == "query_batch")
+                if !catalog::batchable(&child)
+                    || child_spec["annotations"]["readOnlyHint"] != (name == "query_batch")
                 {
                     return invalid(
                         "Use a direct call for permits and discovery. Keep reads and writes separate.",
@@ -184,9 +183,16 @@ impl McpServer {
                 if !valid_step(&child_spec["inputSchema"], &step["arguments"], false) {
                     return invalid("Check batch arguments against the child schema");
                 }
+                if matches!(child.as_str(), "read_record" | "read_artifact")
+                    && step["arguments"].get("offset").is_some_and(|v| !v.is_u64())
+                {
+                    return invalid("Use a literal page offset");
+                }
+                children.push((child.clone(), take_offset(&child, &mut step["arguments"])));
                 step["tool"] = json!(catalog::engine_args(&child, &mut step["arguments"]));
             }
         }
+        let offset = take_offset(name, &mut args);
         let engine_name = catalog::engine_args(name, &mut args);
         let mut envelope = self.backend(&engine_name, &args);
         if let (Some(dir), "prepare_application", true) =
@@ -199,8 +205,20 @@ impl McpServer {
                 Err(e) => eprintln!("job-harness: CV not staged for upload: {e}"),
             }
         }
+        page(name, &mut envelope, offset);
+        if !children.is_empty()
+            && let Some(rows) = envelope
+                .get_mut("data")
+                .and_then(|d| d.get_mut("results"))
+                .and_then(Value::as_array_mut)
+        {
+            for (row, (child, offset)) in rows.iter_mut().zip(children) {
+                page(&child, &mut row["result"], offset);
+                row["tool"] = json!(child);
+            }
+        }
         self.clean(&mut envelope);
-        bounded(envelope)
+        envelope
     }
     fn clean(&self, out: &mut Value) {
         if let Some(data) = out.get_mut("data").and_then(Value::as_object_mut) {
@@ -261,11 +279,84 @@ fn valid_step(schema: &Value, value: &Value, allow_ref: bool) -> bool {
         _ => false,
     }
 }
-fn bounded(out: Value) -> Value {
+fn take_offset(name: &str, args: &mut Value) -> u64 {
+    if matches!(name, "read_record" | "read_artifact") {
+        return args
+            .as_object_mut()
+            .unwrap()
+            .remove("offset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+    }
+    0
+}
+fn page(name: &str, out: &mut Value, offset: u64) {
+    let key = match name {
+        "read_record" => "text",
+        "read_artifact" => "content_base64",
+        _ => return,
+    };
+    let Some(text) = out["data"][key].as_str() else {
+        return;
+    };
+    let start = offset as usize;
+    if !text.is_char_boundary(start) {
+        *out = invalid("Use the previous next_offset");
+        return;
+    }
+    let mut end = text.len().min(start + 24576);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // Escaping control characters may take six bytes per byte of source.
+    while json!(&text[start..end]).to_string().len() > 28000 {
+        end = start + (end - start) / 2;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    let more = end < text.len();
+    out["data"][key] = json!(&text[start..end]);
+    if more {
+        out["data"]["next_offset"] = json!(end);
+    }
+}
+fn bounded(mut out: Value) -> Value {
     if out.to_string().len() <= 32768 {
         return out;
     }
-    json!({"schema_version":2,"ok":out["ok"],"data":{"truncated":true,"completed":out["data"]["completed"],"message":"Result exceeds 32 KiB. Narrow reads or inspect saved state. Never repeat a write or external action based on this response."},"error":if out["ok"]==true{Value::Null}else{json!({"code":"result_too_large","message":"Check saved state before continuing.","retryable":false})},"next":[]})
+    // The engine bounds the permits themselves at 40,000 encoded bytes before
+    // committing. A replay intentionally cannot reissue them.
+    if out["data"]["ready_for_single_archive"] == true {
+        out["data"] = json!({"permits":out["data"]["permits"],"ready_for_single_archive":true,"plan_id":out["data"]["plan_id"]});
+        out["next"] = json!([]);
+        return out;
+    }
+    if out["data"]["ready_for_single_submit"] == true {
+        out["data"] = json!({"attempt_id":out["data"]["attempt_id"],"ready_for_single_submit":true,"packet_id":out["data"]["packet"]["packet_id"],"status":"submitting"});
+        out["next"] = json!([]);
+        return out;
+    }
+    if out["error"]["code"] == "invalid_arguments" {
+        return invalid("Invalid arguments. Check the input schema.");
+    }
+    let mut data = json!({"truncated":true,"message":"Result exceeds 32 KiB. Narrow reads or inspect saved state. Never repeat a write or external action based on this response."});
+    for key in [
+        "completed",
+        "failed_step",
+        "run_id",
+        "plan_id",
+        "attempt_id",
+        "packet_id",
+    ] {
+        if let Some(value) = out["data"]
+            .get(key)
+            .filter(|v| !v.is_null() && v.to_string().len() < 512)
+        {
+            data[key] = value.clone();
+        }
+    }
+    json!({"schema_version":2,"ok":out["ok"],"data":data,"error":if out["ok"]==true{Value::Null}else{json!({"code":"result_too_large","message":"Check saved state before continuing.","retryable":false})},"next":[]})
 }
 
 /// Copy a frozen packet CV to `<uploads>/<sha256>/<its source file name>`: the employer
@@ -312,10 +403,21 @@ impl ServerHandler for McpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions({
- let mut text=String::from("Use sourced facts. Credentials and external actions stay with the host. Never repeat an uncertain action.");
- for (name,hint) in [("get_workspace","Start with get_workspace once."),("inspect_tools","Use inspect_tools for available schemas."),("query_batch","Group reads in query_batch."),("execute_batch","Use execute_batch for ordered writes."),("begin_submission","Call begin_submission once immediately before submitting.")]{if self.advertised(name){text.push(' ');text.push_str(hint);}}
- text
- })
+                let mut text = String::from("Use sourced facts. Credentials and external actions stay with the host. Never repeat an uncertain action.");
+                for (name, hint) in [
+                    ("get_workspace", "Start with get_workspace once."),
+                    ("inspect_tools", "Use inspect_tools for available schemas."),
+                    ("query_batch", "Group reads in query_batch."),
+                    ("execute_batch", "Use execute_batch for ordered writes."),
+                    ("begin_submission", "Call begin_submission once immediately before submitting."),
+                ] {
+                    if self.advertised(name) {
+                        text.push(' ');
+                        text.push_str(hint);
+                    }
+                }
+                text
+            })
     }
 
     async fn list_tools(
@@ -374,11 +476,68 @@ pub async fn serve(
         Backend::Local(engine) => engine.call("bootstrap", &json!({})),
         Backend::Remote(client) => client.call("bootstrap", &json!({})).await,
     };
-    let service =
-        McpServer::configured(backend, profile, specs, coordination_only, &boot, filters)?
-            .with_uploads(uploads)
-            .serve(rmcp::transport::stdio())
-            .await?;
+    let mut available = specs.clone();
+    if let Backend::Remote(client) = &backend {
+        let remote = client.call("inspect_tools", &json!({})).await;
+        let rows = remote["data"]["tools"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Remote tool discovery failed"))?;
+        available
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("Invalid catalog"))?
+            .retain(|name, _| {
+                rows.iter().any(|row| {
+                    row["name"] == *name
+                        && row["read_only"] == contracts::is_read_only(name).unwrap_or(false)
+                })
+            });
+    }
+    let service = McpServer::configured(
+        backend,
+        profile,
+        &available,
+        coordination_only,
+        &boot,
+        filters,
+    )?
+    .with_uploads(uploads)
+    .serve(rmcp::transport::stdio())
+    .await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_one_shot_and_paged_reads() {
+        let permits = json!([{"id":"x".repeat(39000)}]);
+        let out = bounded(
+            json!({"ok":true,"data":{"ready_for_single_archive":true,"permits":permits,"archive_actions":"a".repeat(50000)}}),
+        );
+        assert_eq!(out["data"]["permits"], permits);
+        assert_eq!(out["data"]["ready_for_single_archive"], true);
+        assert!(out.to_string().len() < 41000);
+        for (name, key, text) in [
+            ("read_record", "text", "𐐀\n\0é".repeat(10000)),
+            ("read_artifact", "content_base64", "abcd".repeat(20000)),
+        ] {
+            let mut offset = 0;
+            let mut joined = String::new();
+            loop {
+                let mut out = json!({"ok":true,"data":{(key):text,"sha256":"hash"}});
+                page(name, &mut out, offset);
+                let result = bounded(out);
+                assert_eq!(result["data"]["sha256"], "hash");
+                joined.push_str(result["data"][key].as_str().unwrap());
+                let Some(next) = result["data"]["next_offset"].as_u64() else {
+                    break;
+                };
+                assert!(next > offset);
+                offset = next;
+            }
+            assert_eq!(joined, text);
+        }
+    }
 }

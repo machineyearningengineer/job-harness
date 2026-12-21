@@ -12,6 +12,8 @@ fn catalogs_and_calls() {
         &["--read-only"],
         &["--deny-external-actions"],
         &["--toolsets", "notes"],
+        &["--toolsets", "inbox", "--deny-external-actions"],
+        &["--toolsets", "applications"],
         &["--query", "?read_only=true&toolsets=runs,workspace"],
         &["--tool-profile", "full", "--deny-external-actions"],
     ] {
@@ -85,8 +87,18 @@ fn exercise(flags: &[&str]) {
     let has = |name: &str| tools.iter().any(|t| t["name"] == name);
     assert_eq!(has("begin_mail_archive"), full);
     assert_eq!(has("begin_submission"), full);
-    assert_eq!(has("execute_batch"), !readonly);
-    assert_eq!(has("get_workspace"), !flags.contains(&"notes"));
+    assert_eq!(has("execute_batch"), !readonly && !flags.contains(&"inbox"));
+    assert_eq!(has("get_workspace"), !flags.contains(&"--toolsets"));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    for name in [
+        "get_workspace",
+        "execute_batch",
+        "begin_submission",
+        "query_batch",
+        "inspect_tools",
+    ] {
+        assert_eq!(instructions.contains(name), has(name))
+    }
     if flags.is_empty() {
         assert!(tools.len() < 25 && list.to_string().len() < 24000);
     }
@@ -137,66 +149,20 @@ fn exercise(flags: &[&str]) {
         let mut args = sample(schema);
         match name {
             "query_batch" => {
-                args = json!({"steps":[{"id":"one","tool":if flags.contains(&"notes"){"list_notes"}else{"list_operations"},"arguments":{}}]})
+                args = json!({"steps":[{"id":"one","tool":if flags.contains(&"notes"){"list_notes"}else if flags.contains(&"inbox"){"check_inbox"}else if flags.contains(&"applications"){"find_application"}else{"list_operations"},"arguments":{}}]})
             }
             "execute_batch" => {
-                args = json!({"steps":[{"id":"one","tool":"save_note","arguments":{"text":"sample","source_kind":"personal_notes","idempotency_key":"batch"}}]})
+                args = if flags.contains(&"applications") {
+                    json!({"steps":[{"id":"one","tool":"rebuild_pipeline","arguments":{"idempotency_key":"batch"}}]})
+                } else {
+                    json!({"steps":[{"id":"one","tool":"save_note","arguments":{"text":"sample","source_kind":"personal_notes","idempotency_key":"batch"}}]})
+                }
             }
-            "get_workspace"
-            | "inspect_tools"
-            | "read_record"
-            | "find_application"
-            | "suggest_meeting_times"
-            | "get_approved_answer"
-            | "check_duplicate"
-            | "start_run"
-            | "get_run"
-            | "list_events"
-            | "finish_run"
-            | "pause_run"
-            | "resume_run"
-            | "record_event"
-            | "update_application"
-            | "create_application"
-            | "save_receipt"
-            | "prepare_packet"
-            | "reserve_submission"
-            | "begin_submission"
-            | "finish_submission"
-            | "cancel_reservation"
-            | "reconcile_tracker"
-            | "rebuild_pipeline"
-            | "get_packet"
-            | "prepare_application"
-            | "plan_adapter"
-            | "record_adapter_result"
-            | "search_workspace"
-            | "review_queue"
-            | "preview_packet"
-            | "save_note"
-            | "propose_note"
-            | "review_note"
-            | "accept_note"
-            | "archive_note"
-            | "list_notes"
-            | "build_context"
-            | "check_workflow"
-            | "check_inbox"
-            | "record_mail_review"
-            | "approve_archive"
-            | "withdraw_archive"
-            | "record_archive_outcome"
-            | "reconcile_archive"
-            | "begin_mail_archive"
-            | "save_artifact"
-            | "read_artifact"
-            | "checkpoint_run"
-            | "screen_vacancies"
-            | "get_company_research"
-            | "save_company_research"
-            | "list_operations"
-            | "plan_workflow" => {}
-            _ => panic!("Missing MCP coverage for {name}"),
+            _ => {}
+        }
+        job_harness_core::contracts::validate(schema, &args).unwrap();
+        if args.get("idempotency_key").is_some() {
+            args["idempotency_key"] = json!(name);
         }
         let mut bad = args.clone();
         bad["unexpected"] = json!(true);
@@ -212,26 +178,73 @@ fn exercise(flags: &[&str]) {
                 .contains("unexpected")
         );
         let out = call(name, args);
-        assert_eq!(out["schema_version"], 2, "{name}");
-        assert!(
-            !matches!(
-                out["error"]["code"].as_str(),
-                Some("tool_denied" | "unknown_tool" | "deferred_tool" | "internal_error")
-            ),
-            "{name}: {out}"
-        );
-        if matches!(
-            name,
-            "get_workspace"
-                | "inspect_tools"
-                | "query_batch"
-                | "execute_batch"
-                | "find_application"
-        ) {
-            assert_eq!(out["ok"], true, "{name}: {out}");
-        }
+        let expected = match name {
+            "query_batch"
+            | "execute_batch"
+            | "list_operations"
+            | "plan_workflow"
+            | "find_application"
+            | "suggest_meeting_times"
+            | "get_approved_answer"
+            | "start_run"
+            | "list_events"
+            | "reconcile_tracker"
+            | "rebuild_pipeline"
+            | "get_workspace"
+            | "inspect_tools"
+            | "search_workspace"
+            | "review_queue"
+            | "save_note"
+            | "list_notes"
+            | "build_context"
+            | "check_workflow"
+            | "check_inbox" => None,
+            "read_record" | "read_artifact" => Some("path_denied"),
+            "begin_submission" => Some("submit_replay_blocked"),
+            "check_duplicate"
+            | "get_packet"
+            | "preview_packet"
+            | "propose_note"
+            | "review_note"
+            | "accept_note"
+            | "archive_note"
+            | "save_artifact"
+            | "screen_vacancies"
+            | "get_company_research" => Some("invalid_arguments"),
+            "get_run"
+            | "finish_run"
+            | "pause_run"
+            | "resume_run"
+            | "record_event"
+            | "update_application"
+            | "create_application"
+            | "save_receipt"
+            | "prepare_packet"
+            | "reserve_submission"
+            | "finish_submission"
+            | "cancel_reservation"
+            | "prepare_application"
+            | "plan_adapter"
+            | "record_adapter_result"
+            | "record_mail_review"
+            | "approve_archive"
+            | "withdraw_archive"
+            | "record_archive_outcome"
+            | "reconcile_archive"
+            | "begin_mail_archive"
+            | "save_company_research"
+            | "checkpoint_run" => Some("invalid_state"),
+            _ => panic!("No MCP expectation for {name}"),
+        };
+        assert_eq!(out["schema_version"], 2);
+        assert_eq!(out["ok"], expected.is_none(), "{name}: {out}");
+        assert_eq!(out["error"]["code"].as_str(), expected, "{name}: {out}");
     }
     if full {
+        let large = "x".repeat(100_000);
+        let error = call("get_workspace", json!({(large):true}));
+        assert_eq!(error["error"]["code"], "invalid_arguments");
+        assert!(error.to_string().len() < 1024);
         let out = call(
             "execute_batch",
             json!({"steps":[{"id":"a","tool":"rebuild_pipeline","arguments":{"idempotency_key":"never"}},{"id":"b","tool":"rebuild_pipeline","arguments":{"idempotency_key":"x","bad":0}}]}),
@@ -252,6 +265,9 @@ fn exercise(flags: &[&str]) {
 // Exercise the handler with schema-valid synthetic inputs. Missing records and
 // absent run IDs deliberately exercise domain errors without real side effects.
 fn sample(schema: &Value) -> Value {
+    if schema["pattern"] == "^[a-f0-9]{64}$" {
+        return json!("a".repeat(64));
+    }
     if let Some(first) = schema["enum"].get(0) {
         return first.clone();
     }

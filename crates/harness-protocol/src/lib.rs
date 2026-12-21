@@ -28,6 +28,7 @@ pub const FOCUSED_TOOLS: &[&str] = &[
     "search_workspace",
     "inspect_tools",
     "read_record",
+    "read_artifact",
     "query_batch",
     "execute_batch",
     "update_application",

@@ -122,7 +122,9 @@ fn description(name: &str) -> Option<&'static str> {
         "search_workspace" => {
             "Search indexed evidence across files. Use application history for stage filters."
         }
-        "read_record" => "Read one allowlisted source file and its hash after locating it.",
+        "read_record" => {
+            "Read source text and its hash. Follow next_offset in bytes for large files."
+        }
         "query_batch" => {
             "Run up to 20 reads. Reference earlier results with {\"$ref\":\"step.data.field\"}. No nested batches."
         }
@@ -161,6 +163,9 @@ fn description(name: &str) -> Option<&'static str> {
             "Save evidence after an archive attempt, including uncertain outcomes."
         }
         "reconcile_archive" => "Resolve a previously uncertain archive using fresh evidence.",
+        "read_artifact" => {
+            "Read base64 and file hash. Concatenate pages at next_offset (base64 characters) and verify the hash."
+        }
         "save_artifact" => "Store immutable bytes by content hash for later use in a packet.",
         "save_receipt" => "Copy submission evidence into the workspace.",
         _ => return None,
@@ -206,6 +211,10 @@ pub fn project(
                     input["properties"].as_object_mut().unwrap().remove(key);
                 }
             }
+            if matches!(name, "read_artifact" | "read_record") {
+                input["properties"]["offset"] =
+                    json!({"type":"integer","minimum":0,"maximum":14000000});
+            }
             let destructive = matches!(
                 name,
                 "execute_batch"
@@ -219,7 +228,20 @@ pub fn project(
                     | "rebuild_pipeline"
                     | "record_adapter_result"
             );
-            catalog.insert(name.into(),json!({"name":name,"description":description(name).or_else(||spec["description"].as_str()),"inputSchema":input,"annotations":{"readOnlyHint":read,"destructiveHint":destructive,"openWorldHint":false,"idempotentHint":name!="execute_batch"}}));
+            catalog.insert(
+                name.into(),
+                json!({
+                    "name":name,
+                    "description":description(name).or_else(||spec["description"].as_str()),
+                    "inputSchema":input,
+                    "annotations":{
+                        "readOnlyHint":read,
+                        "destructiveHint":destructive,
+                        "openWorldHint":false,
+                        "idempotentHint":name!="execute_batch"
+                    }
+                }),
+            );
         };
         if source == "daily_update" {
             for &(name, _, fields) in MAIL {
@@ -240,5 +262,24 @@ pub fn project(
             add(public_name(source), spec["inputSchema"].clone())
         }
     }
+    for (batch, read) in [("query_batch", true), ("execute_batch", false)] {
+        if !catalog
+            .iter()
+            .any(|(n, s)| batchable(n) && s["annotations"]["readOnlyHint"] == read)
+        {
+            catalog.remove(batch);
+        }
+    }
     Ok(catalog)
+}
+
+pub(super) fn batchable(name: &str) -> bool {
+    !matches!(
+        name,
+        "inspect_tools"
+            | "query_batch"
+            | "execute_batch"
+            | "begin_submission"
+            | "begin_mail_archive"
+    )
 }

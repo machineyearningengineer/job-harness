@@ -107,5 +107,5 @@ the CLI operations `context_pack`, `daily_check`, `workflow_check` and
 `intake_note`. For CLI `daily_update`, use `record_mail_review`, `approve_archive`,
 `withdraw_archive`, `begin_mail_archive`, `record_archive_outcome` or
 `reconcile_archive` directly. Workflow operation values remain unchanged.
-Results over 32 KiB return a truncation notice. Narrow reads or inspect saved
+Large records and artifacts use `next_offset` with the full file hash. Other results over 32 KiB return a truncation notice, except one-shot permits (up to 40,000 bytes plus envelope). Narrow reads or inspect saved
 state before continuing. Never repeat an uncertain action.

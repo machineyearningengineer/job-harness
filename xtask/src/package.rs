@@ -195,7 +195,18 @@ impl Installed {
                 structured["schema_version"] == 2 && structured["ok"] == true,
                 "MCP bootstrap envelope failed"
             );
-            job_harness_core::contracts::validate(&specs["bootstrap"]["outputSchema"], structured)?;
+            let mut output = specs["bootstrap"]["outputSchema"].clone();
+            let data = &mut output["properties"]["data"]["anyOf"][0];
+            data["required"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|k| !matches!(k.as_str(), Some("ledger" | "cli_fallback" | "plan")));
+            ensure!(
+                structured["data"].get("ledger").is_none()
+                    && structured["data"].get("cli_fallback").is_none(),
+                "MCP leaked host paths"
+            );
+            job_harness_core::contracts::validate(&output, structured)?;
             let text = serde_json::to_value(&result)?;
             let text: Value = serde_json::from_str(
                 text["content"][0]["text"]
