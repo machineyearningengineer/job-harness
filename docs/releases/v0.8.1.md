@@ -8,6 +8,7 @@
 - **`--toolsets applications` and `--toolsets inbox` work alone.** They include `start_run`, `get_run` and `finish_run`. The default catalog also lists `start_run`.
 - **Startup is steadier.** If the workspace can't be read at launch, permitted submission and archive tools stay listed and are checked on each call. If a remote `jh serve` is down, the MCP server still starts within about five seconds.
 - **`review_queue` works with queued archives.** It failed whenever an approved archive was waiting.
+- **Update Job Harness before Browser Relay.** Relay renamed its MCP tools. `jh browser mcp` and `jh browser watch` now work with the old and new names, and a CAPTCHA handoff is refused under either. Relay workflows (`run_workflow`) are refused too, because their handoffs always wait.
 - `rebuild_pipeline` is no longer marked destructive, because it only regenerates a derived file.
 
 If you use 0.8.0, update and restart your MCP clients. Tool names are unchanged.
