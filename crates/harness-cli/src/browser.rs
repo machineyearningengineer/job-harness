@@ -345,9 +345,21 @@ fn screen(line: &[u8]) -> Screened {
     } else {
         return Screened::Forward(msg);
     };
+    // A notification gets no answer, as Relay gives none.
+    if msg.get("id").is_none() {
+        return Screened::Blank;
+    }
     Screened::Refuse(
         json!({"jsonrpc":"2.0","id":msg["id"],"result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":text}]}}),
     )
+}
+
+/// One JSON-RPC line. serde_json writes U+2028 and U+2029 raw inside strings, and
+/// some Node line readers split on them, so escape both.
+fn encode(msg: &Value) -> String {
+    msg.to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 /// Leave refused workflows out of discovery too. Other lines pass unchanged.
@@ -360,7 +372,7 @@ fn hide_workflows(line: &[u8]) -> Option<Vec<u8>> {
     let before = tools.len();
     tools.retain(|t| !is_workflow(t["name"].as_str().unwrap_or_default()));
     (tools.len() != before).then(|| {
-        let mut out = serde_json::to_vec(&msg).unwrap_or_default();
+        let mut out = encode(&msg).into_bytes();
         out.push(b'\n');
         out
     })
@@ -412,7 +424,7 @@ fn filter(
         match screen(&line) {
             Screened::Blank => {}
             Screened::Forward(msg) => {
-                writeln!(relay, "{msg}")?;
+                writeln!(relay, "{}", encode(&msg))?;
                 relay.flush()?;
             }
             Screened::Refuse(reply) => {
@@ -702,6 +714,21 @@ mod tests {
             String::from_utf8(relay).unwrap(),
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n"
         );
+    }
+    #[test]
+    fn forwarded_lines_keep_line_separators_escaped() {
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"type_text\",\"arguments\":{\"text\":\"a\\u2028b\\u2029c\"}}}\n\
+            {\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"run_workflow\",\"arguments\":{}}}\n";
+        let mut relay = Vec::new();
+        let agent = std::sync::Mutex::new(Vec::new());
+        filter(input.as_bytes(), &mut relay, &agent).unwrap();
+        let sent = String::from_utf8(relay).unwrap();
+        assert!(!sent.contains('\u{2028}') && !sent.contains('\u{2029}'));
+        assert_eq!(sent.lines().count(), 1);
+        let msg: Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(msg["params"]["arguments"]["text"], "a\u{2028}b\u{2029}c");
+        // A refused notification is dropped without an answer.
+        assert!(agent.into_inner().unwrap().is_empty());
     }
     #[test]
     fn discovery_leaves_out_refused_workflows() {
