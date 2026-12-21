@@ -32,6 +32,7 @@ pub const FOCUSED_TOOLS: &[&str] = &[
     "query_batch",
     "execute_batch",
     "update_application",
+    "start_run",
     "get_run",
     "prepare_application",
     "begin_submission",

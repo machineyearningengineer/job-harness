@@ -525,7 +525,7 @@ impl Engine {
         }
         counts["pending_mail_actions"] = json!(pending_mail_actions(state).len());
         for row in pending_mail_actions(state) {
-            items.push(json!({"kind":"mail_archive_action","urgency":"urgent_now","urgency_reason":"Pending durable mail archive action","action_id":row["action_id"],"plan_id":row["plan_id"],"status":row["status"],"next_action":"Inspect queued host work or reconcile observed mailbox state; never blindly retry"}));
+            items.push(json!({"kind":"mail_archive_action","urgency":"urgent_now","urgency_reason":"Pending durable mail archive action","action_id":row["action_id"],"plan_id":row["plan_id"],"status":row["status"],"reason":"Archive work was approved but no final outcome is recorded.","next_action":"Inspect queued host work or reconcile observed mailbox state; never blindly retry"}));
         }
         let mut urgency_counts = json!({"urgent_now":0,"upcoming":0,"background":0});
         for item in &items {

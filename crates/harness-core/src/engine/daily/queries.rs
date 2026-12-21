@@ -48,16 +48,23 @@ fn thread_page(rows: &[Value], offset: usize, limit: usize) -> (Vec<Value>, Valu
 }
 
 impl Engine {
-    fn project_mail_row(&self, snapshot: &Value, row: &Value, path: &str) -> Value {
+    fn project_mail_row(
+        &self,
+        snapshot: &Value,
+        row: &Value,
+        path: &str,
+        records: &crate::workflow::Records,
+    ) -> Value {
         let mut item = row.clone();
         for key in ["provider", "mailbox_id", "observed_at"] {
             item[key] = snapshot[key].clone();
         }
         item["source_path"] = json!(path);
         let supplied = row["record_path"].as_str();
-        let attribution = crate::workflow::mail(
+        let attribution = crate::workflow::mail_with(
             &self.root,
             &json!({"provider":snapshot["provider"],"thread_id":row["thread_id"],"message_ids":row["thread_message_ids"],"request_message_ids":row["request_message_ids"],"latest_message_id":row["latest_message_id"],"vacancy_url":row["vacancy_url"],"posting_id":row["posting_id"],"company":row["company"],"candidate_records":supplied.into_iter().collect::<Vec<_>>(),"requires_reply":row["needs_reply"],"replied_to_message_ids":row["replied_to_message_ids"],"observed_at":snapshot["observed_at"]}),
+            records,
         );
         match attribution {
             Ok(check) => {
@@ -167,8 +174,9 @@ impl Engine {
         // Backfills must enter before newer partial scans, independent of recording order.
         scans.sort_by(|a, b| a.observed.cmp(&b.observed).then(a.index.cmp(&b.index)));
         let mut source_summaries = BTreeMap::new();
+        let records = crate::workflow::records(&self.root);
         for scan in &scans {
-            self.merge_daily_threads(&mut threads, &scan.snapshot, &scan.path)?;
+            self.merge_daily_threads(&mut threads, &scan.snapshot, &scan.path, &records)?;
             let plan = &scan.plan;
             if ["provider", "mailbox_id"]
                 .iter()
@@ -381,6 +389,7 @@ impl Engine {
         threads: &mut MailThreads,
         snapshot: &Value,
         path: &str,
+        records: &crate::workflow::Records,
     ) -> Result<()> {
         let observed = chrono::DateTime::parse_from_rfc3339(s(snapshot, "observed_at")?).unwrap();
         let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -388,7 +397,7 @@ impl Engine {
             grouped
                 .entry(s(row, "thread_id")?.into())
                 .or_default()
-                .push(self.project_mail_row(snapshot, row, path));
+                .push(self.project_mail_row(snapshot, row, path, records));
         }
         for (thread, mut rows) in grouped {
             let key = (

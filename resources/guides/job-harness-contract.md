@@ -38,7 +38,7 @@ For incremental activity, read the newest `list_events` page and remember the fi
 
 `checkpoint_run` replaces a running workflow’s work list under the coordinator lock. Start with `expected_revision: 0`, then pass the last returned `progress.revision`. Save a new revision with a new idempotency key. On `stale_checkpoint`, reload and merge changes. An identical replay returns the original acknowledgement. An example checkpoint is `{"completed":["job-1"],"remaining":["job-2"],"cursors":[{"source":"board","cursor":"page-2"}],"evidence":["https://jobs.example.invalid/1"]}`. Use stable identifiers and non-secret cursors. Omit credentials, form contents and raw messages.
 
-`get_workspace` (CLI `bootstrap`) reports compact progress on unfinished runs. `get_run` returns the checkpoint, outstanding actions and a computed `resume_state`. For `reconcile`, inspect live outcomes before any continuation, including actions outside the first page. For `waiting`, get the person's answer through the existing pause and resume flow. For `continue`, recheck scope, records, source freshness and authorization before resuming remaining work. Leave `finished` runs closed. Clear remaining work through a checkpoint before completing a run, or finish as partial. The host saves checkpoints explicitly. Uncheckpointed conversation and in-flight browser state are not recovered.
+`get_workspace` (CLI `bootstrap`) reports compact progress on unfinished runs. `get_run` returns the checkpoint, outstanding actions and a computed `resume_state`. On MCP a long checkpoint arrives in pages: call `get_run` directly with `checkpoint_offset` set to `checkpoint_page.next_offset` until it is null, and join each list before saving a new checkpoint. For `reconcile`, inspect live outcomes before any continuation, including actions outside the first page. For `waiting`, get the person's answer through the existing pause and resume flow. For `continue`, recheck scope, records, source freshness and authorization before resuming remaining work. Leave `finished` runs closed. Clear remaining work through a checkpoint before completing a run, or finish as partial. The host saves checkpoints explicitly. Uncheckpointed conversation and in-flight browser state are not recovered.
 
 ## Screen listings and reuse company research
 
@@ -58,8 +58,10 @@ A failed batch forwards its failing child's recovery hints in the outer next lis
     {"id":"start","tool":"start_run","arguments":{
       "operation":"reconcile","scope":{},
       "user_request":"Reconcile the fixture tracker","idempotency_key":"fixture:run"}},
-    {"id":"inspect","tool":"get_run","arguments":{
-      "run_id":{"$ref":"start.data.run_id"}}}
+    {"id":"save","tool":"checkpoint_run","arguments":{
+      "run_id":{"$ref":"start.data.run_id"},"expected_revision":0,
+      "checkpoint":{"completed":[],"remaining":["fixture-1"],"cursors":[],"evidence":[]},
+      "idempotency_key":"fixture:save"}}
   ]
 }
 ```
