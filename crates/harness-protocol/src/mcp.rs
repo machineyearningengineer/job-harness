@@ -19,7 +19,7 @@ mod catalog;
 mod fit;
 use catalog::Scope;
 pub use catalog::{Filters, project, public_name};
-use harness_core::contracts;
+use harness_core::{contracts, engine::resolve_refs};
 
 /// Where tool calls run: this process's ledger, or a `jh serve` (remote mode).
 #[derive(Clone)]
@@ -181,7 +181,25 @@ impl McpServer {
         let name = public_name(name);
         let mut children = vec![];
         let out = self.dispatch(name, arguments, &mut children);
-        fit::bounded(name, &children, out)
+        if out.to_string().len() <= fit::LIMIT {
+            return out;
+        }
+        let results = out["data"]["results"].clone();
+        let reread = |step: Option<usize>, limit: u64| {
+            let mut args = match step {
+                None => arguments.clone(),
+                Some(i) => {
+                    let done = results.as_array()?.iter().map(|row| {
+                        let id = row["id"].as_str().unwrap_or_default();
+                        (id.to_owned(), row["result"].clone())
+                    });
+                    resolve_refs(&arguments["steps"][i]["arguments"], &done.collect()).ok()?
+                }
+            };
+            args["limit"] = json!(limit);
+            Some(self.inbox(&args))
+        };
+        fit::bounded(name, &children, out, &reread)
     }
     /// Say why a tool is missing, so the agent asks for the right change.
     fn unavailable(&self, name: &str) -> Value {
@@ -213,6 +231,12 @@ impl McpServer {
         }
         out
     }
+    /// Read a smaller inbox page. The caller has already been allowed this read.
+    fn inbox(&self, args: &Value) -> Value {
+        let mut out = self.backend("daily_check", args);
+        self.clean(&mut out);
+        out
+    }
     fn dispatch(&self, name: &str, arguments: &Value, children: &mut Vec<String>) -> Value {
         let Some(spec) = self.catalog.get(name) else {
             return self.unavailable(name);
@@ -231,10 +255,16 @@ impl McpServer {
         }
         let mut args = arguments.clone();
         if matches!(name, "query_batch" | "execute_batch") {
+            let mut seen = vec![];
             for step in args["steps"].as_array_mut().unwrap() {
                 let child = public_name(step["tool"].as_str().unwrap()).to_owned();
                 let Some(child_spec) = self.catalog.get(&child) else {
-                    return self.unavailable(&child);
+                    let mut out = self.unavailable(&child);
+                    let id = step["id"].as_str().unwrap_or_default();
+                    let reason = out["error"]["message"].as_str().unwrap_or_default();
+                    let reason: String = reason.chars().take(400).collect();
+                    out["error"]["message"] = json!(format!("Step {id} ({child}): {reason}"));
+                    return out;
                 };
                 if !catalog::batchable(&child) {
                     return self.bad_step(step, &child, "call this tool directly, not in a batch");
@@ -259,6 +289,14 @@ impl McpServer {
                 ) {
                     return self.bad_step(step, &child, &message);
                 }
+                if let Some(missing) = unknown_ref(&step["arguments"], &seen) {
+                    return self.bad_step(
+                        step,
+                        &child,
+                        &format!("$ref {missing} must name an earlier step's result field"),
+                    );
+                }
+                seen.push(step["id"].as_str().unwrap_or_default().to_owned());
                 if let Some(key) = catalog::page_arg(&child)
                     && step["arguments"].get(key).is_some()
                 {
@@ -394,6 +432,21 @@ fn valid_step(schema: &Value, value: &Value, path: &str, allow_ref: bool) -> Res
             "{path}: expected {}",
             schema["type"].as_str().unwrap_or("value")
         )),
+    }
+}
+
+/// The first reference that no earlier step can satisfy.
+fn unknown_ref<'a>(value: &'a Value, seen: &[String]) -> Option<&'a str> {
+    match value {
+        Value::Object(map) => match map.get("$ref").and_then(Value::as_str) {
+            Some(path) => {
+                let step = path.split_once('.').map_or("", |(step, _)| step);
+                (!seen.iter().any(|id| id == step)).then_some(path)
+            }
+            None => map.values().find_map(|v| unknown_ref(v, seen)),
+        },
+        Value::Array(items) => items.iter().find_map(|v| unknown_ref(v, seen)),
+        _ => None,
     }
 }
 

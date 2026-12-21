@@ -3,15 +3,29 @@ use super::invalid;
 use serde_json::{Value, json};
 
 pub(super) const LIMIT: usize = 32_768;
-const NOTICE: &str = "Shortened to fit 32 KiB. Follow next_offset or checkpoint_page, page with offset/limit, or call the tool alone for the rest. Committed writes stay committed: replaying one with the same idempotency_key returns its result.";
+const FLOOR: usize = 1_024;
+const NOTICE: &str = "Shortened to fit 32 KiB; omitted lists what was cut. Follow next_offset or checkpoint_page, or call that tool alone. Committed writes stay committed: replaying one with the same idempotency_key returns its result.";
+/// Lists that a sibling `page` counts, so cutting one moves its next_offset.
+const PAGED: [&str; 7] = [
+    "matches",
+    "events",
+    "items",
+    "notes",
+    "attempts",
+    "unresolved_attempts",
+    "communications",
+];
 const LISTS: [&str; 4] = ["remaining", "cursors", "evidence", "completed"];
 
 fn size(value: &Value) -> usize {
     value.to_string().len()
 }
 
+/// Reads `check_inbox` again with a smaller limit; the index names its batch step.
+pub(super) type Reread<'a> = &'a dyn Fn(Option<usize>, u64) -> Option<Value>;
+
 /// Keep `out` within `LIMIT`. `tools` names each batch step's tool; it is empty for direct calls.
-pub(super) fn bounded(name: &str, tools: &[String], mut out: Value) -> Value {
+pub(super) fn bounded(name: &str, tools: &[String], mut out: Value, reread: Reread) -> Value {
     if size(&out) <= LIMIT {
         return out;
     }
@@ -28,9 +42,15 @@ pub(super) fn bounded(name: &str, tools: &[String], mut out: Value) -> Value {
         return out;
     }
     if tools.is_empty() {
+        if name == "check_inbox" {
+            narrow(&mut out, LIMIT - 512, &|limit| reread(None, limit));
+        }
+        if size(&out) <= LIMIT {
+            return out;
+        }
         shrink(name, &mut out, LIMIT - 512);
     } else {
-        batch(tools, &mut out);
+        batch(tools, &mut out, reread);
     }
     if out["data"].is_object() {
         out["data"]["message"] = json!(NOTICE);
@@ -38,24 +58,55 @@ pub(super) fn bounded(name: &str, tools: &[String], mut out: Value) -> Value {
     out
 }
 
-/// Keep small steps whole and give larger ones what remains.
-fn batch(tools: &[String], out: &mut Value) {
+/// The inbox pages whole threads and offers only the archive targets it displays, so ask it
+/// for a smaller page instead of cutting one.
+fn narrow(out: &mut Value, budget: usize, read: &dyn Fn(u64) -> Option<Value>) {
+    loop {
+        // One limit pages all three lists. Aim under the budget: every read costs time.
+        let data = &out["data"];
+        let shown = [
+            &data["communications"],
+            &data["attention"]["items"],
+            &data["archive_actions"],
+        ]
+        .map(|list| list.as_array().map_or(0, Vec::len));
+        let shown = shown.into_iter().max().unwrap_or(0);
+        if size(out) <= budget || shown <= 1 {
+            return;
+        }
+        let limit = (shown * budget * 4 / (size(out) * 5)).clamp(1, shown - 1) as u64;
+        match read(limit) {
+            Some(page) if page["ok"] == true => *out = page,
+            _ => return,
+        }
+    }
+}
+
+/// Keep steps whole, smallest first, while every later step can still have `FLOOR` bytes.
+fn batch(tools: &[String], out: &mut Value, reread: Reread) {
     if size(&out["next"]) > 4096 {
         out["next"] = json!([]);
     }
+    let whole = size(out);
     let failed = out["data"]["failed_step"].clone();
     let Some(rows) = out["data"]["results"].as_array_mut() else {
         return shrink("", out, LIMIT - 512);
     };
+    let results: usize = rows.iter().map(|row| size(&row["result"])).sum();
+    let mut left = LIMIT.saturating_sub(whole - results + 512);
     let mut order: Vec<_> = (0..rows.len()).collect();
     // The failure explains what to do next, so it is served first.
     order.sort_by_key(|&i| (rows[i]["id"] != failed, size(&rows[i])));
-    let mut left = LIMIT - 5120 - rows.len() * 160;
     for (done, &i) in order.iter().enumerate() {
-        let share = left / (order.len() - done);
+        let rest = order.len() - done - 1;
+        let share = left / (rest + 1);
+        let tool = tools.get(i).map_or("", String::as_str);
         let result = &mut rows[i]["result"];
-        if size(result) > share {
-            shrink(tools.get(i).map_or("", String::as_str), result, share);
+        if size(result) > left.saturating_sub(rest * FLOOR) {
+            if tool == "check_inbox" {
+                narrow(result, share, &|limit| reread(Some(i), limit));
+            }
+            shrink(tool, result, share);
         }
         left = left.saturating_sub(size(result));
     }
@@ -71,11 +122,12 @@ fn shrink(name: &str, out: &mut Value, budget: usize) {
         out["next"] = json!([]);
     }
     // A page cut by the caller's own offset keeps its continuation; only unpaged results are cut here.
-    if matches!(name, "read_record" | "read_artifact")
-        && budget > 2048
+    if let Some(key) = file_text(name)
+        && out["data"][key].is_string()
         && out["data"].get("next_offset").is_none()
     {
-        return page(name, out, 0, budget - 1024);
+        let frame = size(out) - size(&out["data"][key]) + 64;
+        return page(name, out, 0, budget.saturating_sub(frame).max(256));
     }
     if name == "get_run" && out["data"]["checkpoint"].is_object() && budget > 4096 {
         let checkpoint = out["data"]["checkpoint"].take();
@@ -96,70 +148,119 @@ fn shrink(name: &str, out: &mut Value, budget: usize) {
     trim(&mut out["data"], data);
 }
 
-/// Cut the largest list first. If lists are not enough, keep only short top-level values.
+/// Halve the largest list or long text until `data` fits, recording each cut in `omitted`.
 fn trim(data: &mut Value, budget: usize) {
     if !data.is_object() {
         return;
     }
     let budget = budget.saturating_sub(256);
-    let mut omitted = serde_json::Map::new();
-    while size(data) + size(&json!(omitted)) > budget {
-        let mut path = String::new();
-        let mut largest = 0;
-        largest_list(data, "", &mut path, &mut largest);
-        let Some(list) = data.pointer_mut(&path).and_then(Value::as_array_mut) else {
+    let mut omitted = json!({});
+    while size(data) + size(&omitted) > budget {
+        // Below this, cutting saves less than recording the cut.
+        let mut largest = (512, String::new());
+        find_largest(data, "", &mut largest);
+        let path = largest.1;
+        match data.pointer_mut(&path) {
+            Some(Value::Array(list)) => {
+                let total = list.len();
+                list.truncate(total / 2);
+                let returned = list.len();
+                let first = &omitted[&path]["total"];
+                let total = if first.is_null() {
+                    json!(total)
+                } else {
+                    first.clone()
+                };
+                omitted[&path] = json!({"returned":returned,"total":total});
+                continue_page(data, &path, returned);
+            }
+            Some(Value::String(text)) => {
+                let total = text.len();
+                let mut end = total / 2;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+                let first = &omitted[&path]["total_bytes"];
+                let total = if first.is_null() {
+                    json!(total)
+                } else {
+                    first.clone()
+                };
+                omitted[&path] = json!({"returned_bytes":end,"total_bytes":total});
+            }
+            _ => break,
+        }
+    }
+    // Nothing long is left to cut: drop the largest fields, which keeps identities.
+    while size(data) + size(&omitted) > budget {
+        let fields = data.as_object_mut().unwrap();
+        let Some(key) = fields
+            .iter()
+            .max_by_key(|(_, value)| size(value))
+            .map(|(key, _)| key.clone())
+        else {
             break;
         };
-        let total = list.len();
-        list.truncate(total / 2);
-        let returned = list.len();
-        let total = omitted
-            .get(&path)
-            .map_or(json!(total), |o| o["total"].clone());
-        omitted.insert(path, json!({"returned":returned,"total":total}));
-    }
-    if size(data) + size(&json!(omitted)) > budget {
-        let mut kept = 0;
-        data.as_object_mut().unwrap().retain(|key, value| {
-            let bytes = key.len() + size(value) + 4;
-            let keep = !value.is_array() && bytes < 256 && kept + bytes < budget;
-            kept += if keep { bytes } else { 0 };
-            keep
-        });
-        omitted.clear();
+        fields.remove(&key);
+        omitted
+            .as_object_mut()
+            .unwrap()
+            .retain(|path, _| !path.starts_with(&format!("/{key}/")));
+        omitted[format!("/{key}")] = json!("dropped");
     }
     data["truncated"] = json!(true);
-    if !omitted.is_empty() {
-        data["omitted"] = Value::Object(omitted);
+    if omitted != json!({}) {
+        data["omitted"] = omitted;
     }
 }
-fn largest_list(value: &Value, at: &str, path: &mut String, largest: &mut usize) {
+/// A cut page continues at the first row it lost.
+fn continue_page(data: &mut Value, path: &str, returned: usize) {
+    let (parent, key) = path.rsplit_once('/').unwrap_or_default();
+    if PAGED.contains(&key)
+        && let Some(page) = data.pointer_mut(parent).and_then(|p| p.get_mut("page"))
+        && let Some(offset) = page["offset"].as_u64()
+    {
+        page["next_offset"] = json!(offset + returned as u64);
+    }
+}
+fn find_largest(value: &Value, at: &str, largest: &mut (usize, String)) {
+    let mut offer = |bytes: usize| {
+        if bytes > largest.0 {
+            *largest = (bytes, at.into());
+        }
+    };
     match value {
+        Value::String(_) => offer(size(value)),
         Value::Array(rows) => {
-            if rows.len() > 1 && size(value) > *largest {
-                *largest = size(value);
-                *path = at.into();
+            if rows.len() > 1 {
+                offer(size(value));
             }
             for (i, row) in rows.iter().enumerate() {
-                largest_list(row, &format!("{at}/{i}"), path, largest);
+                find_largest(row, &format!("{at}/{i}"), largest);
             }
         }
         Value::Object(map) => {
             for (key, child) in map {
                 let key = key.replace('~', "~0").replace('/', "~1");
-                largest_list(child, &format!("{at}/{key}"), path, largest);
+                find_largest(child, &format!("{at}/{key}"), largest);
             }
         }
         _ => {}
     }
 }
 
+fn file_text(name: &str) -> Option<&'static str> {
+    match name {
+        "read_record" => Some("text"),
+        "read_artifact" => Some("content_base64"),
+        _ => None,
+    }
+}
 /// Page file text from a byte `offset`, keeping the encoded text within `budget`.
 pub(super) fn page(name: &str, out: &mut Value, offset: u64, budget: usize) {
-    let key = match name {
-        "read_record" => "text",
-        "read_artifact" => "content_base64",
-        _ => return,
+    let Some(key) = file_text(name) else {
+        return;
     };
     let Some(text) = out["data"][key].as_str() else {
         return;
@@ -174,8 +275,12 @@ pub(super) fn page(name: &str, out: &mut Value, offset: u64, budget: usize) {
         end -= 1;
     }
     // Escaping control characters may take six bytes per byte of source.
-    while size(&json!(&text[start..end])) > budget {
-        end = start + (end - start) / 2;
+    loop {
+        let encoded = size(&json!(&text[start..end]));
+        if encoded <= budget || end == start {
+            break;
+        }
+        end = start + ((end - start) * budget / encoded).min(end - start - 1);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -232,10 +337,21 @@ mod tests {
             "begin_mail_archive",
             &[],
             json!({"ok":true,"data":{"ready_for_single_archive":true,"permits":permits,"archive_actions":"a".repeat(50000)}}),
+            &|_, _| None,
         );
         assert_eq!(out["data"]["permits"], permits);
         assert_eq!(out["data"]["ready_for_single_archive"], true);
         assert!(size(&out) < 41000);
+        let out = bounded(
+            "begin_submission",
+            &[],
+            json!({"ok":true,"data":{"ready_for_single_submit":true,"attempt_id":"a1","packet":{"packet_id":"p1","blob":"b".repeat(50000)}}}),
+            &|_, _| None,
+        );
+        assert_eq!(
+            out["data"],
+            json!({"attempt_id":"a1","ready_for_single_submit":true,"packet_id":"p1","status":"submitting"})
+        );
     }
 
     #[test]
@@ -249,7 +365,7 @@ mod tests {
             loop {
                 let mut out = json!({"ok":true,"data":{(key):text,"sha256":"hash"}});
                 page(name, &mut out, offset, 28_000);
-                let result = bounded(name, &[], out);
+                let result = bounded(name, &[], out, &|_, _| None);
                 assert_eq!(result["data"]["sha256"], "hash");
                 joined.push_str(result["data"][key].as_str().unwrap());
                 let Some(next) = result["data"]["next_offset"].as_u64() else {
@@ -263,14 +379,20 @@ mod tests {
     }
 
     #[test]
-    fn unlistable_data_keeps_its_identities() {
+    fn data_that_cannot_be_cut_is_dropped_by_name() {
+        let many: serde_json::Map<_, _> = (0..2000)
+            .map(|i| (format!("k{i}"), json!(["abcdefgh", "ijklmnop"])))
+            .collect();
         let out = bounded(
             "prepare_application",
             &[],
-            json!({"schema_version":2,"ok":true,"data":{"attempt_id":"a1","packet":{"blob":"x".repeat(60000)}},"error":null,"next":[]}),
+            json!({"schema_version":2,"ok":true,"data":{"attempt_id":"a1","many":many,"text":"x".repeat(60000)},"error":null,"next":[]}),
+            &|_, _| None,
         );
         assert_eq!(out["data"]["attempt_id"], "a1");
         assert_eq!(out["data"]["truncated"], true);
+        assert_eq!(out["data"]["omitted"]["/many"], "dropped");
+        assert_eq!(out["data"]["omitted"]["/text"]["total_bytes"], 60000);
         assert!(size(&out) <= LIMIT);
     }
 
@@ -290,7 +412,7 @@ mod tests {
             if offset > 0 {
                 page_checkpoint(&mut out, offset, 20_000);
             }
-            let out = bounded("get_run", &[], out);
+            let out = bounded("get_run", &[], out, &|_, _| None);
             assert!(size(&out) <= LIMIT);
             for list in LISTS {
                 let rows = out["data"]["checkpoint"][list].as_array().unwrap();

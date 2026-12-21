@@ -72,6 +72,143 @@ fn large_batches_return_every_step() {
     assert!(whole >= 1, "steps that fit stay whole");
 }
 
+/// Follow next_offset to the end, as an agent does.
+fn walk(read: &dyn Fn(u64) -> Value, list: &str, id: &str) -> Vec<String> {
+    let (mut seen, mut offset) = (vec![], 0);
+    loop {
+        let data = read(offset);
+        let rows = data[list].as_array().unwrap();
+        seen.extend(rows.iter().map(|r| r[id].as_str().unwrap().to_owned()));
+        if offset == 0 {
+            assert!(rows.len() < 50, "{list}: {} bytes", data.to_string().len());
+        }
+        match data["page"]["next_offset"].as_u64() {
+            Some(next) => {
+                assert!(next > offset);
+                offset = next;
+            }
+            None => return seen,
+        }
+    }
+}
+
+#[test]
+fn shortened_pages_continue_without_losing_rows() {
+    let dir = ledger(json!({}));
+    let server = open(dir.path(), Filters::default());
+    for i in 0..60 {
+        let tracking = json!({"company":format!("Fictional {i}"),"stage":"saved","next_action":"Review","checked":"2026-10-12","vacancy_url":format!("https://jobs.example.test/{i}/{}","x".repeat(700))});
+        let text = format!("# Fictional {i} — Engineer\n\n<!-- tracking\n{tracking}\n-->\n");
+        std::fs::write(dir.path().join(format!("applications/r{i:02}.md")), text).unwrap();
+    }
+    let direct = |offset: u64| {
+        ok(
+            &server,
+            "find_application",
+            json!({"limit":50,"offset":offset}),
+        )
+    };
+    let batched = |offset: u64| {
+        let step = |id: &str| json!({"id":id,"tool":"find_application","arguments":{"limit":50,"offset":offset}});
+        let out = ok(
+            &server,
+            "query_batch",
+            json!({"steps":[step("a"),step("b"),step("c")]}),
+        );
+        if offset == 0 {
+            assert_eq!(out["truncated"], true);
+        }
+        out["results"][1]["result"]["data"].clone()
+    };
+    for read in [&direct as &dyn Fn(u64) -> Value, &batched] {
+        let seen = walk(read, "matches", "record_path");
+        assert_eq!(seen.len(), 60);
+        assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 60);
+    }
+
+    // The inbox also keeps archive targets matched to the messages it displays.
+    let ids: Vec<_> = (0..60)
+        .map(|i| format!("m{i:02}-{}", "x".repeat(150)))
+        .collect();
+    let (path, _) = mail(dir.path(), "inbox", &ids);
+    let args = |offset: u64| json!({"mail_observations_path":path,"limit":50,"offset":offset});
+    let check = |data: Value| {
+        let shown = data["communications"].as_array().unwrap();
+        for action in data["archive_plan"]["actions"].as_array().unwrap() {
+            let id = &action["message_ids"][0];
+            assert!(shown.iter().any(|row| row["message_id"] == *id));
+        }
+        data
+    };
+    let direct = |offset: u64| check(ok(&server, "check_inbox", args(offset)));
+    let batched = |offset: u64| {
+        let steps = json!([{"id":"a","tool":"check_inbox","arguments":args(offset)},{"id":"b","tool":"get_workspace","arguments":{}}]);
+        let out = ok(&server, "query_batch", json!({"steps":steps}));
+        check(out["results"][0]["result"]["data"].clone())
+    };
+    for read in [&direct as &dyn Fn(u64) -> Value, &batched] {
+        let seen = walk(read, "communications", "message_id");
+        assert_eq!(seen.len(), 60);
+        assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 60);
+    }
+}
+
+#[test]
+fn twenty_large_reads_each_return_a_page() {
+    let dir = ledger(json!({}));
+    let server = open(dir.path(), Filters::default());
+    std::fs::create_dir_all(dir.path().join("context/companies")).unwrap();
+    let path = "context/companies/big.md";
+    std::fs::write(dir.path().join(path), "synthetic line\n".repeat(500)).unwrap();
+    let steps: Vec<_> = (0..20)
+        .map(|i| json!({"id":format!("s{i}"),"tool":"read_record","arguments":{"path":path}}))
+        .collect();
+    let data = ok(&server, "query_batch", json!({"steps":steps}));
+    assert!(data.to_string().len() > 28_000, "the space is used");
+    for row in data["results"].as_array().unwrap() {
+        let page = &row["result"]["data"];
+        let read = page["text"].as_str().unwrap().len();
+        assert!(read > 500);
+        assert_eq!(page["next_offset"].as_u64().unwrap_or(7500), read as u64);
+    }
+    let offset =
+        json!({"steps":[{"id":"a","tool":"read_record","arguments":{"path":path,"offset":5}}]});
+    let out = server.invoke("query_batch", &offset);
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("directly")
+    );
+}
+
+#[test]
+fn one_enormous_run_never_hides_the_workspace_or_its_question() {
+    let dir = ledger(json!({}));
+    let server = open(dir.path(), Filters::default());
+    let long = |c: &str| c.repeat(19_000);
+    let run = ok(
+        &server,
+        "start_run",
+        json!({"operation":"reconcile","scope":{"query":long("q"),"company":long("c")},"user_request":"Synthetic","idempotency_key":"r"}),
+    )["run_id"]
+        .clone();
+    ok(
+        &server,
+        "pause_run",
+        json!({"run_id":run,"question":format!("Which office? {}",long("w")),"context":long("x"),"idempotency_key":"p"}),
+    );
+    let home = ok(&server, "get_workspace", json!({}));
+    assert!(home["settings"]["permissions"].is_object());
+    assert_eq!(home["health"]["unfinished_run_count"], 1);
+    assert!(!home["omitted"].as_object().unwrap().is_empty());
+    let data = ok(&server, "get_run", json!({"run_id":run}));
+    assert_eq!(data["run"]["run_id"], run);
+    assert_eq!(data["resume_state"], "waiting");
+    assert!(data.to_string().contains("Which office?"));
+    assert!(!data["omitted"].as_object().unwrap().is_empty());
+}
+
 #[test]
 fn large_batches_keep_the_failure_and_its_recovery() {
     let dir = ledger(json!({}));
@@ -283,7 +420,11 @@ fn refusals_name_the_real_cause() {
             "query_batch",
             &json!({"steps":[{"id":"a","tool":tool,"arguments":{}}]}),
         );
-        assert_eq!(batched["error"], out["error"]);
+        let reason = out["error"]["message"].as_str().unwrap();
+        assert_eq!(
+            batched["error"]["message"],
+            format!("Step a ({tool}): {reason}")
+        );
         format!("{} {}", out["error"]["message"], out["error"]["recovery"])
     };
     let server = open(dir.path(), Filters::default());
@@ -328,6 +469,11 @@ fn batch_errors_name_the_step_tool_and_field() {
             "rebuild_pipeline",
             json!({"idempotency_key":first,"bad":1}),
             "unknown fields: bad",
+        ),
+        (
+            "resume_run",
+            json!({"run_id":{"$ref":"later.data.run_id"},"answer":"x","idempotency_key":"q"}),
+            "earlier step",
         ),
     ] {
         let out = server.invoke(
@@ -455,6 +601,7 @@ fn published_policy_matches_the_reviewed_table() {
         assert_eq!(hints["readOnlyHint"], kind == "read", "{name}");
         assert_eq!(hints["destructiveHint"], kind == "overwrite", "{name}");
         assert_eq!(hints["openWorldHint"], false, "{name}");
+        assert_eq!(hints["idempotentHint"], name != "execute_batch", "{name}");
         if group != "discovery" {
             assert!(grouped[group].contains_key(&name), "{name}");
             for (other, tools) in &grouped {

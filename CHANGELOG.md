@@ -2,9 +2,9 @@
 
 ## 0.8.1 — MCP results you can rely on
 
-- **Large results keep their content.** 0.8.0 replaced any result over 32 KiB with a notice. Batches now keep every step's outcome and as much data as fits. `get_workspace` always returns your settings, and `get_run` pages long checkpoints with `checkpoint_offset`. Shortened results list what was cut in `omitted`.
+- **Large results keep their content.** 0.8.0 replaced any result over 32 KiB with a notice. Batches now keep every step's outcome and share the space between steps. `get_workspace` keeps your settings, and `get_run` pages long checkpoints with `checkpoint_offset`. Shortened results list what was cut in `omitted`, and `next_offset` continues from the first missing row.
 - **Refusals give the real reason.** A tool that is switched off, filtered out or renamed says which setting, toolset or replacement applies.
-- **Batch errors name the step, tool and field**, with a link to the schema. Nothing runs until every step is valid.
+- **Batch errors name the step, tool and field**, with a link to the schema. Every step's arguments and references are checked before anything runs.
 - **`--toolsets applications` and `--toolsets inbox` work alone.** They include `start_run`, `get_run` and `finish_run`. The default catalog also lists `start_run`.
 - **Startup is steadier.** If the workspace can't be read at launch, permitted submission and archive tools stay listed and are checked on each call. If a remote `jh serve` is down, the MCP server still starts within about five seconds.
 - **`review_queue` works with queued archives.** It failed whenever an approved archive was waiting.
