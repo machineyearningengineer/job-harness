@@ -1,6 +1,7 @@
 //! Results, refusals and scopes an agent sees, on synthetic workspaces.
 use harness_core::{contracts, workspace};
 use job_harness_protocol::mcp::{Filters, McpServer, project};
+use rmcp::ServerHandler;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -559,6 +560,51 @@ fn a_failed_startup_read_does_not_hide_permits() {
         &json!({"attempt_id":"none","idempotency_key":"b"}),
     );
     assert_ne!(out["error"]["code"], "tool_denied", "{out}");
+}
+
+#[test]
+fn permission_changes_apply_without_a_restart() {
+    let dir = ledger(json!({}));
+    let file = dir.path().join("config/career-ledger.json");
+    let set = |permissions: Value| {
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        config["permissions"] = permissions;
+        std::fs::write(&file, config.to_string()).unwrap();
+    };
+    let listed = |server: &McpServer, name: &str| server.get_tool(name).is_some();
+    let submit = json!({"attempt_id":"none","idempotency_key":"b"});
+    let denied = |server: &McpServer| {
+        server.invoke("begin_submission", &submit)["error"]["code"] == "tool_denied"
+    };
+    let server = open(dir.path(), Filters::default());
+    let batched = open(dir.path(), Filters::default());
+    let restricted = McpServer::with_policy(dir.path(), "full", &specs(), true).unwrap();
+    let reader = open(
+        dir.path(),
+        Filters {
+            read_only: true,
+            ..Default::default()
+        },
+    );
+    assert!(denied(&server) && !listed(&server, "begin_submission"));
+
+    set(json!({"auto_apply_portal":true}));
+    // The first call after the change reaches the engine; other permits stay off.
+    assert!(!denied(&server) && listed(&server, "begin_submission"));
+    assert!(!listed(&server, "begin_mail_archive"));
+    // Reading the workspace is enough, directly or in a batch.
+    let step = json!({"steps":[{"id":"a","tool":"get_workspace","arguments":{}}]});
+    ok(&batched, "query_batch", step);
+    assert!(listed(&batched, "begin_submission"));
+    // Launch filters still win.
+    for server in [&restricted, &reader] {
+        ok(server, "get_workspace", json!({}));
+        assert!(denied(server) && !listed(server, "begin_submission"));
+    }
+
+    set(json!({"auto_apply_portal":false}));
+    ok(&server, "get_workspace", json!({}));
+    assert!(denied(&server) && !listed(&server, "begin_submission"));
 }
 
 /// Every tool's toolset and hints. Changing one is a deliberate edit here.

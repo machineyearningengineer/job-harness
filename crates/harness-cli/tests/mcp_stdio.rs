@@ -347,6 +347,60 @@ fn a_remote_outage_still_initializes() {
     let _ = child.wait();
 }
 
+#[test]
+fn a_permission_change_updates_the_running_clients_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    job_harness_core::workspace::initialize(temp.path()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_job-harness"))
+        .arg("--root")
+        .arg(temp.path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    // Every message up to the response, so notifications are seen too.
+    let mut send = |message: Value| {
+        writeln!(input, "{message}").unwrap();
+        let mut seen = vec![];
+        while message.get("id").is_some() {
+            let line: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+            let done = line["id"] == message["id"];
+            seen.push(line);
+            if done {
+                break;
+            }
+        }
+        seen
+    };
+    let init = send(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"permissions","version":"1"}}}),
+    );
+    let tools = &init[0]["result"]["capabilities"]["tools"];
+    assert_eq!(tools["listChanged"], true, "{init:?}");
+    send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let listed = |seen: Vec<Value>| seen[0].to_string().contains(r#""name":"begin_submission""#);
+    assert!(!listed(send(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+    )));
+    let read = |id: u64| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"get_workspace","arguments":{}}});
+    assert_eq!(send(read(3)).len(), 1, "nothing changed, nothing announced");
+    let file = temp.path().join("config/career-ledger.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["permissions"]["auto_apply_portal"] = json!(true);
+    std::fs::write(file, config.to_string()).unwrap();
+    let seen = send(read(4));
+    assert_eq!(seen[0]["method"], "notifications/tools/list_changed");
+    assert!(listed(send(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}})
+    )));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 // Exercise the handler with schema-valid synthetic inputs. Missing records and
 // absent run IDs deliberately exercise domain errors without real side effects.
 fn sample(schema: &Value) -> Value {

@@ -188,10 +188,10 @@ fn description(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-/// What this session was launched with. The catalog and every refusal come from here.
+/// What this session was launched with and the permissions last read. The catalog and every refusal come from here.
 #[derive(Clone)]
 pub(super) struct Scope {
-    /// The workspace's own flags, or null when they could not be read at startup.
+    /// The workspace's own flags, or null until they can be read.
     pub permissions: Value,
     pub restricted: bool,
     pub filters: Filters,
@@ -219,6 +219,14 @@ pub(super) fn page_arg(name: &str) -> Option<&'static str> {
     }
 }
 impl Scope {
+    /// Whether the workspace switches off this one-shot tool. Unknown permissions do not:
+    /// the engine checks them again on every call.
+    pub fn unpermitted(&self, name: &str) -> bool {
+        let flags = permits(name);
+        !flags.is_empty()
+            && !self.permissions.is_null()
+            && !flags.iter().any(|flag| self.permissions[flag] == true)
+    }
     /// Why this session leaves a tool out, and what would change that.
     pub fn excluded(&self, name: &str) -> Option<(String, &'static str)> {
         if name == "daily_update" {
@@ -248,18 +256,13 @@ impl Scope {
                 "To use it, the user adds that toolset to the MCP server's launch options and restarts it.",
             ));
         }
-        let flags = permits(name);
-        // Unknown permissions stay listed: the engine checks them again on every call.
-        if !flags.is_empty()
-            && !self.permissions.is_null()
-            && !flags.iter().any(|flag| self.permissions[flag] == true)
-        {
+        if self.unpermitted(name) {
             return Some((
                 format!(
-                    "{name} was not permitted when this session started: config permissions.{} was not true.",
-                    flags.join(" or permissions.")
+                    "{name} is not permitted: config permissions.{} is not true.",
+                    permits(name).join(" or permissions.")
                 ),
-                "Leave the prepared work for the candidate. Only they can change this setting, then restart the MCP server.",
+                "Leave the prepared work for the candidate. Only they can change this setting. Call get_workspace once they have; no restart is needed.",
             ));
         }
         None

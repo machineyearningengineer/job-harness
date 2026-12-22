@@ -98,8 +98,9 @@ Launch with `jh mcp --query '?read_only=true&toolsets=workspace,runs'` or
 `jh mcp --read-only --toolsets workspace,runs`. Groups are workspace, runs,
 applications, inbox and notes. Selecting groups exposes their tools directly.
 Groups whose tools need a `run_id` also list `start_run`, `get_run` and `finish_run`.
-Use `--tool-profile full` for all enabled tools. Restart after changing workspace
-permissions. The engine rechecks permits when used. These filters narrow one
+Use `--tool-profile full` for all enabled tools. A changed workspace
+permission applies at the next `get_workspace` or permit call, without a restart, and
+the client is told its tool list changed. The engine rechecks permits when used. These filters narrow one
 host process. Access to the underlying Unix socket or CLI gives independent
 workspace access. Keep credentials in the host.
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.3 — Setting changes without restarts
+
+- **Permission changes apply straight away.** Turn a submission or archive permission on or off, and a running MCP session follows at the next `get_workspace` or permit call. Clients are told that the tool list changed. Launch filters still apply, and the engine still checks every permit.
+- **A remote outage is waited out once.** Calls to a stopped `jh serve` used to wait 30 seconds each. They now share one 30-second wait, then report the outage within about two seconds until the server returns.
+
+If you use 0.8.2, update and restart your MCP clients. Tool names are unchanged.
+
 ## 0.8.2 — Named agents for Browser Relay
 
 - **`jh browser --run-id` takes lower-case letters, digits and hyphens only.** Relay's grants cover only sessions named that way. Ledger-generated run IDs already fit; a run ID restored from an older workspace backup may not, so pick a new, unused one. A browser profile made earlier under a run ID with capitals or underscores stays in Relay's folder, untouched; `--browser NAME` still opens it, though no grant can cover it once Relay enforces grants.
