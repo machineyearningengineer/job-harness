@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Relay workflows are back, without CAPTCHA pauses.** `jh browser mcp` lists and runs `run_workflow` when Browser Relay shows that it limits a script to `authentication` and `question` handoffs. Any other handoff ends the run without pausing the browser. On an older Relay, workflows are still refused.
+
 ## 0.8.3 — Setting changes without restarts
 
 - **Permission changes apply straight away.** Turn a submission or archive permission on or off, and a running MCP session follows at the next `get_workspace` or permit call. Clients are told that the tool list changed. Launch filters still apply, and the engine still checks every permit.

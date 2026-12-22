@@ -1148,3 +1148,37 @@ fn each_browser_route_names_its_agent_and_keeps_one_already_set() {
     assert_eq!(jh(&["mcp"], Some("desk-claude")), "desk-claude mcp");
     assert_eq!(jh(&["status"], Some("desk-claude")), "desk-claude status");
 }
+
+#[cfg(unix)]
+#[test]
+fn agents_always_run_relay_with_the_workflow_handoff_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let relay = bin.join("browser-relay");
+    std::fs::write(
+        &relay,
+        "#!/bin/sh\necho \"${BROWSER_RELAY_WORKFLOW_HANDOFFS-unset}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A wider limit in the caller's environment never reaches Relay.
+    for set in [None, Some("authentication,verification,question")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_job-harness"));
+        cmd.args(["browser", "mcp"])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env_remove("BROWSER_RELAY_WORKFLOW_HANDOFFS")
+            .stdin(Stdio::null());
+        if let Some(set) = set {
+            cmd.env("BROWSER_RELAY_WORKFLOW_HANDOFFS", set);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "authentication,question"
+        );
+    }
+}

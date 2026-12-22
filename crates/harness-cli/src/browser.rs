@@ -6,6 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub fn servers(ledger: Value, preference: Option<&str>, active: bool) -> Value {
@@ -318,7 +319,7 @@ impl Browser {
 }
 const SET_ASIDE: &str = "Not handed off. A run never solves or waits on a CAPTCHA or other verification: a pause would hold this browser from every later role. Set the role aside: if begin_submission ran for it, call finish_submission with outcome outcome_unknown first. Then call update_application with tracking {\"blocked\":\"captcha\",\"blocked_url\":\"<this page's URL>\",\"next_action\":\"Clear the CAPTCHA, then reconcile and apply\"}, which frees its reservation and queues it for later. Then go on to the next role in this browser.";
 
-const NO_WORKFLOW: &str = "Not run. A workflow's handoff always waits and names no purpose, so it could hold this browser on a CAPTCHA. Use the individual browser tools instead, and hand_off (browser_handoff on an older Relay) with purpose authentication or question for a human step.";
+const NO_WORKFLOW: &str = "Not run. This Browser Relay has not shown that it limits what a workflow may pause for, so a script could hold this browser on a CAPTCHA. Use the individual browser tools instead, and hand_off (browser_handoff on an older Relay) with purpose authentication or question for a human step. Updating Browser Relay on this host and reconnecting makes run_workflow available.";
 
 const UNREADABLE: &str =
     "Not sent: send one JSON-RPC object per line, as JSON this proxy can read.";
@@ -345,11 +346,11 @@ enum Screened {
 
 /// Owen's policy, on every agent's only route to the browser: a verification handoff
 /// never reaches Relay, so nothing pauses or parks. A workflow script can hand off too,
-/// always waiting and with no purpose, and can build that call at run time, so no
-/// workflow reaches Relay either. Relay gets the value judged here, re-encoded, never
+/// and can build that call at run time, so only Relay can judge it: a workflow goes
+/// through once Relay has shown it holds scripts to `HANDOFFS` (`limited`). Relay gets the value judged here, re-encoded, never
 /// the agent's bytes, so a line the two parsers read differently cannot slip past; a
 /// line this side cannot read, or that is not one object, goes no further.
-fn screen(line: &[u8]) -> Screened {
+fn screen(line: &[u8], limited: bool) -> Screened {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Screened::Blank;
     }
@@ -369,7 +370,7 @@ fn screen(line: &[u8]) -> Screened {
         && msg["params"]["arguments"]["purpose"] == "verification"
     {
         SET_ASIDE
-    } else if is_workflow(name) {
+    } else if is_workflow(name) && !limited {
         NO_WORKFLOW
     } else {
         return Screened::Forward(msg);
@@ -391,15 +392,36 @@ fn encode(msg: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// Leave refused workflows out of discovery too. Other lines pass unchanged.
-fn hide_workflows(line: &[u8]) -> Option<Vec<u8>> {
+/// Whether Relay lists this workflow tool as held to `HANDOFFS` or fewer. A Relay
+/// that ignores the setting lists no such limit.
+fn is_limited(tool: &Value) -> bool {
+    tool["_meta"][HANDOFFS_META]
+        .as_array()
+        .is_some_and(|purposes| {
+            purposes.iter().all(|p| {
+                p.as_str()
+                    .is_some_and(|p| HANDOFFS.split(',').any(|h| h == p))
+            })
+        })
+}
+
+/// Read Relay's tool list for `limited`, and leave refused workflows out of
+/// discovery. Other lines pass unchanged.
+fn hide_workflows(line: &[u8], limited: &AtomicBool) -> Option<Vec<u8>> {
     if !line.windows(7).any(|w| w == b"\"tools\"") {
         return None;
     }
     let mut msg: Value = serde_json::from_slice(line).ok()?;
     let tools = msg.get_mut("result")?.get_mut("tools")?.as_array_mut()?;
+    let workflow = |t: &Value| is_workflow(t["name"].as_str().unwrap_or_default());
+    let mut listed = tools.iter().filter(|t| workflow(t)).peekable();
+    let held = listed.peek().is_some() && listed.all(is_limited);
+    limited.store(held, Ordering::SeqCst);
+    if held {
+        return None;
+    }
     let before = tools.len();
-    tools.retain(|t| !is_workflow(t["name"].as_str().unwrap_or_default()));
+    tools.retain(|t| !workflow(t));
     (tools.len() != before).then(|| {
         let mut out = encode(&msg).into_bytes();
         out.push(b'\n');
@@ -423,8 +445,16 @@ const RELAY_AGENT: &str = "BROWSER_RELAY_AGENT";
 const MCP_AGENT: &str = "job-harness";
 const WATCH_AGENT: &str = "job-harness-watch";
 
+/// Browser Relay's variable for the purposes a workflow script may pause for, and the
+/// key it lists them under on the workflow tool. Never verification: see `screen`.
+const RELAY_HANDOFFS: &str = "BROWSER_RELAY_WORKFLOW_HANDOFFS";
+const HANDOFFS: &str = "authentication,question";
+const HANDOFFS_META: &str = "browser-relay/workflow-handoffs";
+
 fn mcp(mut cmd: Command) -> anyhow::Result<()> {
+    // Always this limit, whatever the caller has set: it is policy, not a preference.
     let mut child = cmd
+        .env(RELAY_HANDOFFS, HANDOFFS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -436,10 +466,11 @@ fn mcp(mut cmd: Command) -> anyhow::Result<()> {
         })?;
     let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let relay = BufReader::new(child.stdout.take().unwrap());
-    let to_agent = out.clone();
-    let pump = std::thread::spawn(move || relay_lines(relay, &to_agent));
+    let limited = std::sync::Arc::new(AtomicBool::new(false));
+    let (to_agent, seen) = (out.clone(), limited.clone());
+    let pump = std::thread::spawn(move || relay_lines(relay, &to_agent, &seen));
     let mut to_relay = child.stdin.take().unwrap();
-    let result = filter(std::io::stdin().lock(), &mut to_relay, &out);
+    let result = filter(std::io::stdin().lock(), &mut to_relay, &out, &limited);
     drop(to_relay);
     let status = child.wait()?;
     let _ = pump.join();
@@ -447,10 +478,14 @@ fn mcp(mut cmd: Command) -> anyhow::Result<()> {
     std::process::exit(status.code().unwrap_or(1))
 }
 
-fn relay_lines(mut from: impl BufRead, to: &std::sync::Mutex<impl Write>) -> std::io::Result<()> {
+fn relay_lines(
+    mut from: impl BufRead,
+    to: &std::sync::Mutex<impl Write>,
+    limited: &AtomicBool,
+) -> std::io::Result<()> {
     let mut line = Vec::new();
     while from.read_until(b'\n', &mut line)? > 0 {
-        let shown = hide_workflows(&line);
+        let shown = hide_workflows(&line, limited);
         let mut to = to.lock().unwrap();
         to.write_all(shown.as_deref().unwrap_or(&line))?;
         to.flush()?;
@@ -463,10 +498,11 @@ fn filter(
     mut from: impl BufRead,
     relay: &mut impl Write,
     agent: &std::sync::Mutex<impl Write>,
+    limited: &AtomicBool,
 ) -> std::io::Result<()> {
     let mut line = Vec::new();
     while from.read_until(b'\n', &mut line)? > 0 {
-        match screen(&line) {
+        match screen(&line, limited.load(Ordering::SeqCst)) {
             Screened::Blank => {}
             Screened::Forward(msg) => {
                 writeln!(relay, "{}", encode(&msg))?;
@@ -701,7 +737,13 @@ mod tests {
         let lines = lines.join("\n") + "\n";
         let mut relay = Vec::new();
         let agent = std::sync::Mutex::new(Vec::new());
-        filter(lines.as_bytes(), &mut relay, &agent).unwrap();
+        filter(
+            lines.as_bytes(),
+            &mut relay,
+            &agent,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let replies: Vec<Value> = String::from_utf8(agent.into_inner().unwrap())
             .unwrap()
             .lines()
@@ -771,7 +813,13 @@ mod tests {
         );
         let mut relay = Vec::new();
         let agent = std::sync::Mutex::new(Vec::new());
-        filter(input.as_slice(), &mut relay, &agent).unwrap();
+        filter(
+            input.as_slice(),
+            &mut relay,
+            &agent,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let replies: Vec<Value> = String::from_utf8(agent.into_inner().unwrap())
             .unwrap()
             .lines()
@@ -795,7 +843,13 @@ mod tests {
             {\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"run_workflow\",\"arguments\":{}}}\n";
         let mut relay = Vec::new();
         let agent = std::sync::Mutex::new(Vec::new());
-        filter(input.as_bytes(), &mut relay, &agent).unwrap();
+        filter(
+            input.as_bytes(),
+            &mut relay,
+            &agent,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let sent = String::from_utf8(relay).unwrap();
         assert!(!sent.contains('\u{2028}') && !sent.contains('\u{2029}'));
         assert_eq!(sent.lines().count(), 1);
@@ -810,7 +864,7 @@ mod tests {
         let other = json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"tools\":[{\"name\":\"run_workflow\"}]}"}]}});
         let input = format!("{list}\n{other}\n");
         let out = std::sync::Mutex::new(Vec::new());
-        relay_lines(input.as_bytes(), &out).unwrap();
+        relay_lines(input.as_bytes(), &out, &AtomicBool::new(false)).unwrap();
         let out = String::from_utf8(out.into_inner().unwrap()).unwrap();
         let mut lines = out.lines();
         let shown: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
@@ -819,6 +873,45 @@ mod tests {
             json!([{"name":"get_status"},{"name":"hand_off"}])
         );
         assert_eq!(lines.next().unwrap(), other.to_string());
+    }
+    #[test]
+    fn a_workflow_runs_only_while_relay_shows_the_handoff_limit() {
+        let limited = AtomicBool::new(false);
+        // Whether the workflow stays listed and then reaches Relay.
+        let after = |tools: Value| {
+            let list = format!("{}\n", json!({"id":1,"result":{"tools":tools}}));
+            let out = std::sync::Mutex::new(Vec::new());
+            relay_lines(list.as_bytes(), &out, &limited).unwrap();
+            let shown = String::from_utf8(out.into_inner().unwrap()).unwrap();
+            let call = "{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"run_workflow\",\"arguments\":{}}}\n";
+            let (mut relay, agent) = (Vec::new(), std::sync::Mutex::new(Vec::new()));
+            filter(call.as_bytes(), &mut relay, &agent, &limited).unwrap();
+            assert_ne!(relay.is_empty(), agent.into_inner().unwrap().is_empty());
+            assert_eq!(shown.contains("run_workflow"), !relay.is_empty());
+            !relay.is_empty()
+        };
+        let run = |handoffs: Value| json!({"name":"run_workflow","_meta":{HANDOFFS_META:handoffs}});
+        assert!(after(json!([run(json!(["authentication", "question"]))])));
+        assert!(after(json!([run(json!([]))])));
+        // An older Relay, a wider limit, an unreadable one, or no workflow at all.
+        assert!(!after(json!([{"name":"run_workflow"}])));
+        for wide in [
+            json!(["authentication", "question", "verification"]),
+            json!(["authentication,question"]),
+            json!([1]),
+            json!("question"),
+            json!(null),
+        ] {
+            assert!(after(json!([run(json!(["question"]))])));
+            assert!(!after(json!([run(wide.clone())])), "{wide}");
+        }
+        assert!(!after(json!([run(json!([])), {"name":"browser_run"}])));
+        assert!(!after(json!([])));
+        // A limit a page or script prints in a result is not Relay's list.
+        let page = json!({"id":3,"result":{"content":[{"type":"text","text":json!({"tools":[run(json!([]))]}).to_string()}]}});
+        let out = std::sync::Mutex::new(Vec::new());
+        relay_lines(format!("{page}\n").as_bytes(), &out, &limited).unwrap();
+        assert!(!limited.load(Ordering::SeqCst));
     }
     #[test]
     fn watch_reads_status_by_new_then_old_name() {
