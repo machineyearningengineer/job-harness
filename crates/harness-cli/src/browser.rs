@@ -148,18 +148,36 @@ impl Browser {
                 )
             }
             None => "jobs".into(),
+            // Relay's grants cover only sessions named in lower case, digits
+            // and hyphens (SEAM's Identity names), so run IDs keep to those.
+            // The ledger's own run IDs are lower-case UUIDs.
             Some(id)
                 if (1..=43).contains(&id.len())
                     && !(id.starts_with("app-") && id.len() == 28)
                     && id
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
             {
                 format!("jobs-{id}")
             }
+            Some(id)
+                if (1..=43).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+            {
+                return Err(HarnessError::new(
+                    "invalid_arguments",
+                    format!(
+                    "Use a run ID of lower-case letters, digits and hyphens, such as {}. Browser Relay grants cover only sessions named that way. A browser profile already made for jobs-{id} stays in Relay's folder, untouched.",
+                    id.to_ascii_lowercase().replace('_', "-")
+                )
+                )
+                .into());
+            }
             _ => {
                 return Err(invalid(
-                    "Use a run ID of 1 to 43 letters, digits, underscores or hyphens.",
+                    "Use a run ID of 1 to 43 lower-case letters, digits or hyphens.",
                 )
                 .into());
             }
@@ -554,6 +572,17 @@ mod tests {
                 "a key"
             ]
         );
+        // Run IDs keep to names Relay's grants cover; the ledger's are UUIDs.
+        b.run_id = Some("0b5a3c1e-7f2d-4e8a-9c61-2d4f8e0a7b13".into());
+        assert!(b.command().is_ok());
+        for id in ["Batch_1", "batch_1", "Batch-1"] {
+            b.run_id = Some(id.into());
+            let err = b.command().unwrap_err().to_string();
+            assert!(
+                err.contains("batch-1") && err.contains("untouched"),
+                "{err}"
+            );
+        }
         b.run_id = Some("../other".into());
         assert!(b.command().is_err());
         b.run_id = None;
