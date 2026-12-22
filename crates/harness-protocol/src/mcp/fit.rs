@@ -208,6 +208,8 @@ fn trim(data: &mut Value, budget: usize) {
             .unwrap()
             .retain(|path, _| !path.starts_with(&format!("/{key}/")));
         omitted[format!("/{key}")] = json!("dropped");
+        // With no row returned, the page starts over at the row it began with.
+        continue_page(data, &format!("/{key}"), 0);
     }
     data["truncated"] = json!(true);
     if omitted != json!({}) {
@@ -222,6 +224,9 @@ fn continue_page(data: &mut Value, path: &str, returned: usize) {
         && let Some(offset) = page["offset"].as_u64()
     {
         page["next_offset"] = json!(offset + returned as u64);
+        if let Some(more) = page.get_mut("has_more") {
+            *more = json!(true);
+        }
     }
 }
 fn find_largest(value: &Value, at: &str, largest: &mut (usize, String)) {

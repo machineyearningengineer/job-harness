@@ -364,7 +364,9 @@ impl McpServer {
                     return self.bad_step(
                         step,
                         &child,
-                        &format!("$ref {missing} must name an earlier step's result field"),
+                        &format!(
+                            "$ref {missing} must name an earlier step's result field, as step.data.field"
+                        ),
                     );
                 }
                 seen.push(step["id"].as_str().unwrap_or_default().to_owned());
@@ -466,7 +468,7 @@ fn valid_step(schema: &Value, value: &Value, path: &str, allow_ref: bool) -> Res
             ))
         };
     }
-    if !value.to_string().contains(r#""$ref""#) {
+    if !has_ref(value) {
         return contracts::validate(schema, value)
             .map_err(|e| e.message.replacen("arguments", path, 1));
     }
@@ -499,9 +501,17 @@ fn valid_step(schema: &Value, value: &Value, path: &str, allow_ref: bool) -> Res
             }
             Ok(())
         }
-        Value::Array(items) if schema["type"] == "array" => items
-            .iter()
-            .try_for_each(|item| valid_step(&schema["items"], item, path, true)),
+        Value::Array(items) if schema["type"] == "array" => {
+            let count = items.len() as u64;
+            if schema["minItems"].as_u64().is_some_and(|min| count < min)
+                || schema["maxItems"].as_u64().is_some_and(|max| count > max)
+            {
+                return Err(format!("{path}: item count out of range"));
+            }
+            items
+                .iter()
+                .try_for_each(|item| valid_step(&schema["items"], item, path, true))
+        }
         _ => Err(format!(
             "{path}: expected {}",
             schema["type"].as_str().unwrap_or("value")
@@ -509,13 +519,27 @@ fn valid_step(schema: &Value, value: &Value, path: &str, allow_ref: bool) -> Res
     }
 }
 
-/// The first reference that no earlier step can satisfy.
-fn unknown_ref<'a>(value: &'a Value, seen: &[String]) -> Option<&'a str> {
+fn has_ref(value: &Value) -> bool {
     match value {
-        Value::Object(map) => match map.get("$ref").and_then(Value::as_str) {
-            Some(path) => {
-                let step = path.split_once('.').map_or("", |(step, _)| step);
-                (!seen.iter().any(|id| id == step)).then_some(path)
+        Value::Object(map) => map.contains_key("$ref") || map.values().any(has_ref),
+        Value::Array(items) => items.iter().any(has_ref),
+        _ => false,
+    }
+}
+
+/// The first reference that is malformed or that no earlier step can satisfy.
+fn unknown_ref(value: &Value, seen: &[String]) -> Option<String> {
+    match value {
+        Value::Object(map) => match map.get("$ref") {
+            Some(reference) => {
+                let mut parts = reference.as_str().unwrap_or_default().split('.');
+                let step = parts.next().unwrap_or_default();
+                let mut fields = parts.peekable();
+                let valid = map.len() == 1
+                    && seen.iter().any(|id| id == step)
+                    && fields.peek().is_some()
+                    && fields.all(|field| !field.is_empty());
+                (!valid).then(|| reference.to_string())
             }
             None => map.values().find_map(|v| unknown_ref(v, seen)),
         },

@@ -4,6 +4,8 @@
 
 - **Permission changes apply straight away.** Turn a submission or archive permission on or off, and a running MCP session follows at the next `get_workspace` or permit call. Clients are told that the tool list changed. Launch filters still apply, and the engine still checks every permit.
 - **A remote outage is waited out once.** Calls to a stopped `jh serve` used to wait 30 seconds each. They now share one 30-second wait, then report the outage within about two seconds until the server returns.
+- **Shortened pages never skip a row.** In 0.8.1 and 0.8.2, a large batch of long lists could drop a page's rows but still move `next_offset` past the first one. It now restarts at that row. A shortened `list_notes` page also says `has_more`.
+- **More batch mistakes are caught before anything runs:** too many or too few list items beside a `$ref`, and incomplete or malformed references. Plain text that reads `$ref` is accepted. Step IDs are limited to 100 characters, so results always fit in 32 KiB.
 
 If you use 0.8.2, update and restart your MCP clients. Tool names are unchanged.
 

@@ -159,6 +159,56 @@ fn shortened_pages_continue_without_losing_rows() {
 }
 
 #[test]
+fn a_small_share_never_skips_a_row() {
+    for bytes in [100, 300, 900, 2500] {
+        let dir = ledger(json!({}));
+        let server = open(dir.path(), Filters::default());
+        for i in 0..12 {
+            let tracking = json!({"company":format!("Fictional {i}"),"stage":"saved","next_action":"Review","checked":"2026-10-12","vacancy_url":format!("https://jobs.example.test/{i}/{}","x".repeat(bytes))});
+            let text = format!("# Fictional {i} — Engineer\n\n<!-- tracking\n{tracking}\n-->\n");
+            std::fs::write(dir.path().join(format!("applications/r{i:02}.md")), text).unwrap();
+        }
+        let read = |id: String, offset: u64| json!({"id":id,"tool":"find_application","arguments":{"limit":10,"offset":offset}});
+        let steps: Vec<_> = (0..20).map(|i| read(format!("s{i}"), 0)).collect();
+        let data = ok(&server, "query_batch", json!({"steps":steps}));
+        for row in data["results"].as_array().unwrap() {
+            let mut page = row["result"]["data"].clone();
+            let mut seen = vec![];
+            loop {
+                for found in page["matches"].as_array().into_iter().flatten() {
+                    seen.push(found["record_path"].as_str().unwrap().to_owned());
+                }
+                let Some(next) = page["page"]["next_offset"].as_u64() else {
+                    break;
+                };
+                assert_eq!(next, seen.len() as u64, "{bytes}: {page}");
+                page = ok(
+                    &server,
+                    "find_application",
+                    json!({"limit":10,"offset":next}),
+                );
+            }
+            assert_eq!(seen.len(), 12, "{bytes}");
+        }
+    }
+}
+
+#[test]
+fn shortened_note_pages_say_there_is_more() {
+    let dir = ledger(json!({}));
+    let server = open(dir.path(), Filters::default());
+    for i in 0..60 {
+        let args = json!({"text":format!("Synthetic {i}"),"source_kind":"personal_notes","source_label":format!("{i} {}","x".repeat(240)),"idempotency_key":format!("n{i}")});
+        ok(&server, "save_note", args);
+    }
+    let data = ok(&server, "list_notes", json!({"limit":100}));
+    let shown = data["notes"].as_array().unwrap().len();
+    assert!(shown < 60);
+    assert_eq!(data["page"]["has_more"], true, "{}", data["page"]);
+    assert_eq!(data["page"]["next_offset"], shown);
+}
+
+#[test]
 fn twenty_large_reads_each_return_a_page() {
     let dir = ledger(json!({}));
     let server = open(dir.path(), Filters::default());
@@ -480,6 +530,21 @@ fn batch_errors_name_the_step_tool_and_field() {
             json!({"run_id":{"$ref":"later.data.run_id"},"answer":"x","idempotency_key":"q"}),
             "earlier step",
         ),
+        (
+            "pause_run",
+            json!({"run_id":first,"question":"x","context":"x","options":[first,"2","3","4","5","6","7","8","9","10","11"],"idempotency_key":"p"}),
+            "item count",
+        ),
+        (
+            "record_event",
+            json!({"run_id":first,"kind":"mail_reviewed","summary":"x","evidence":[{"$ref":"go."}],"idempotency_key":"e"}),
+            "earlier step",
+        ),
+        (
+            "record_archive_outcome",
+            json!({"run_id":first,"plan_id":"a".repeat(64),"expected_plan_sha256":"a".repeat(64),"results":[{"action_id":"a".repeat(64),"outcome":"failed","observed_labels":{"m":{"$ref":5}}}],"idempotency_key":"o"}),
+            "earlier step",
+        ),
     ] {
         let out = server.invoke(
             "execute_batch",
@@ -496,6 +561,11 @@ fn batch_errors_name_the_step_tool_and_field() {
         }
     }
     assert_eq!(ok(&server, "list_events", json!({}))["page"]["total"], 0);
+    // "$ref" as plain text is not a reference.
+    let find = |id: &str| json!({"steps":[{"id":id,"tool":"find_application","arguments":{"query":"$ref"}}]});
+    ok(&server, "query_batch", find("a"));
+    let long = server.invoke("query_batch", &find(&"x".repeat(101)));
+    assert_eq!(long["error"]["code"], "invalid_arguments");
 }
 
 #[test]

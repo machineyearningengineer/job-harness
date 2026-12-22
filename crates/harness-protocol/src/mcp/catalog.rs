@@ -316,6 +316,11 @@ impl Scope {
                     input["properties"]["offset"] =
                         json!({"type":"integer","minimum":0,"maximum":14000000});
                 }
+                if name.ends_with("_batch") {
+                    // Every result repeats its step's id, so twenty must fit in one response.
+                    input["properties"]["steps"]["items"]["properties"]["id"]["maxLength"] =
+                        json!(100);
+                }
                 if name == "get_run" {
                     input["properties"]["checkpoint_offset"] =
                         json!({"type":"integer","minimum":0,"maximum":1040});
