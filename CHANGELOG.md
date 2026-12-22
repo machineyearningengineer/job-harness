@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Browser routes name their agent for Relay's grants.** `jh browser mcp` sets `BROWSER_RELAY_AGENT=job-harness` and `jh browser watch` sets `job-harness-watch`, unless you set one. Update Job Harness before Relay starts enforcing grants, then run `browser-relay grant --agent job-harness` and `browser-relay grant --agent job-harness-watch --observe` on the browser host. Older Relays ignore the variable.
+- **Browser routes name their agent for Relay's grants.** `jh browser mcp` sets `BROWSER_RELAY_AGENT=job-harness`, and `jh browser watch` and `jh browser status` set `job-harness-watch`, unless you set one. Update Job Harness before Relay starts enforcing grants, then run `browser-relay grant --agent job-harness` and `browser-relay grant --agent job-harness-watch --observe` on the browser host. Older Relays ignore the variable.
 
 ## 0.8.1 — MCP results you can rely on
 
