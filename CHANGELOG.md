@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.3 — Setting changes without restarts
+
+- **Permission changes apply straight away.** Turn a submission or archive permission on or off, and a running MCP session follows at the next `get_workspace` or permit call. Clients are told that the tool list changed. Launch filters still apply, and the engine still checks every permit.
+- **A remote outage is waited out once.** In an MCP session, each call to a stopped `jh serve` used to wait 30 seconds. Calls in a row now share one 30-second wait, then report the outage within about two seconds. An ordinary restart is still waited out.
+- **Shortened pages never skip a row.** In 0.8.1 and 0.8.2, a large batch of long lists could drop a page's rows but still move `next_offset` past the first one. It now restarts at that row. A shortened `list_notes` page also says `has_more`.
+- **More batch mistakes are caught before anything runs:** too many or too few list items beside a `$ref`, and incomplete or malformed references. Plain text that reads `$ref` is accepted. Step IDs are limited to 100 characters, so results always fit in 32 KiB.
+
+If you use 0.8.2, update and restart your MCP clients. Tool names are unchanged.
+
 ## 0.8.2 — Named agents for Browser Relay
 
 - **`jh browser --run-id` takes lower-case letters, digits and hyphens only.** Relay's grants cover only sessions named that way. Ledger-generated run IDs already fit; a run ID restored from an older workspace backup may not, so pick a new, unused one. A browser profile made earlier under a run ID with capitals or underscores stays in Relay's folder, untouched; `--browser NAME` still opens it, though no grant can cover it once Relay enforces grants.

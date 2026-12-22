@@ -12,7 +12,10 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 mod catalog;
@@ -31,10 +34,53 @@ pub enum Backend {
 #[derive(Clone)]
 pub struct McpServer {
     backend: Backend,
-    tools: Arc<Vec<Tool>>,
-    catalog: Arc<serde_json::Map<String, Value>>,
-    scope: Scope,
+    profile: Arc<str>,
+    specs: Arc<Value>,
+    view: Arc<RwLock<Arc<View>>>,
+    /// The advertised tools changed and the client has not been told yet.
+    relist: Arc<AtomicBool>,
     uploads: Option<PathBuf>,
+}
+
+/// What the session offers under the workspace permissions last read.
+struct View {
+    tools: Vec<Tool>,
+    catalog: serde_json::Map<String, Value>,
+    scope: Scope,
+}
+
+impl View {
+    fn new(scope: Scope, profile: &str, specs: &Value) -> anyhow::Result<Self> {
+        let filters = &scope.filters;
+        let mut catalog = scope.project(specs)?;
+        if profile == "focused" && filters.toolsets.is_none() {
+            let inspect = catalog.contains_key("inspect_tools");
+            let reads = inspect && catalog.contains_key("query_batch");
+            let writes = inspect && catalog.contains_key("execute_batch");
+            catalog.retain(|name, spec| {
+                FOCUSED_TOOLS.contains(&name.as_str())
+                    || if spec["annotations"]["readOnlyHint"] == true {
+                        reads
+                    } else {
+                        writes
+                    }
+            });
+        }
+        let tools = catalog
+            .iter()
+            .filter(|(name, _)| {
+                profile == "full"
+                    || filters.toolsets.is_some()
+                    || FOCUSED_TOOLS.contains(&name.as_str())
+            })
+            .map(|(_, spec)| serde_json::from_value(spec.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            tools,
+            catalog,
+            scope,
+        })
+    }
 }
 
 impl McpServer {
@@ -97,39 +143,16 @@ impl McpServer {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(matches!(profile, "focused" | "full"), "Invalid profile");
         let scope = Scope {
-            permissions: boot["data"]["settings"]["permissions"].clone(),
+            permissions: catalog::permissions(boot),
             restricted: coordination_only,
             filters,
         };
-        let filters = &scope.filters;
-        let mut catalog = scope.project(specs)?;
-        if profile == "focused" && filters.toolsets.is_none() {
-            let inspect = catalog.contains_key("inspect_tools");
-            let reads = inspect && catalog.contains_key("query_batch");
-            let writes = inspect && catalog.contains_key("execute_batch");
-            catalog.retain(|name, spec| {
-                FOCUSED_TOOLS.contains(&name.as_str())
-                    || if spec["annotations"]["readOnlyHint"] == true {
-                        reads
-                    } else {
-                        writes
-                    }
-            });
-        }
-        let tools = catalog
-            .iter()
-            .filter(|(name, _)| {
-                profile == "full"
-                    || filters.toolsets.is_some()
-                    || FOCUSED_TOOLS.contains(&name.as_str())
-            })
-            .map(|(_, spec)| serde_json::from_value(spec.clone()))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             backend,
-            tools: Arc::new(tools),
-            catalog: Arc::new(catalog),
-            scope,
+            profile: profile.into(),
+            specs: Arc::new(specs.clone()),
+            view: Arc::new(RwLock::new(Arc::new(View::new(scope, profile, specs)?))),
+            relist: Arc::default(),
             uploads: None,
         })
     }
@@ -140,29 +163,78 @@ impl McpServer {
         self
     }
     fn backend(&self, name: &str, arguments: &Value) -> Value {
-        match &self.backend {
+        let out = match &self.backend {
             Backend::Local(engine) => engine.call(name, arguments),
             // Callers run this on a blocking thread inside the runtime.
             Backend::Remote(client) => {
                 tokio::runtime::Handle::current().block_on(client.call(name, arguments))
             }
+        };
+        if name == "bootstrap" {
+            self.adopt(&out);
         }
+        out
+    }
+    fn view(&self) -> Arc<View> {
+        self.view
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+    /// Follow the permissions in a workspace read, so a changed setting needs no restart.
+    fn adopt(&self, boot: &Value) {
+        let permissions = catalog::permissions(boot);
+        let mut view = self.view.write().unwrap_or_else(PoisonError::into_inner);
+        if permissions.is_null() || permissions == view.scope.permissions {
+            return;
+        }
+        let mut scope = view.scope.clone();
+        scope.permissions = permissions;
+        if let Ok(next) = View::new(scope, &self.profile, &self.specs) {
+            let names = |view: &View| {
+                view.tools
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            if names(&view) != names(&next) {
+                self.relist.store(true, Ordering::Relaxed);
+            }
+            *view = Arc::new(next);
+        }
+    }
+    /// Read the workspace again before refusing a tool its permissions switched off.
+    /// Returns the read's own error, because the setting is then unknown.
+    fn recheck(&self, name: &str) -> Option<Value> {
+        let scope = &self.view().scope;
+        if scope.restricted || scope.filtered(name).is_some() || !scope.unpermitted(name) {
+            return None;
+        }
+        let mut boot = self.backend("bootstrap", &json!({}));
+        self.clean(&mut boot);
+        (boot["ok"] != true).then_some(boot)
     }
 
     fn advertised(&self, name: &str) -> bool {
-        self.tools.iter().any(|t| t.name == name)
+        self.view().tools.iter().any(|t| t.name == name)
     }
     fn inspect(&self, args: &Value) -> Value {
         let schemas = args["include_schemas"] == true;
+        for name in args["names"].as_array().into_iter().flatten() {
+            if let Some(failed) = self.recheck(public_name(name.as_str().unwrap_or_default())) {
+                return failed;
+            }
+        }
+        let view = self.view();
         let mut rows = vec![];
         let names: Vec<_> = match args["names"].as_array() {
             Some(names) => names.iter().filter_map(Value::as_str).collect(),
             None if schemas => return invalid("Specify names for schemas"),
-            None => self.catalog.keys().map(String::as_str).collect(),
+            None => view.catalog.keys().map(String::as_str).collect(),
         };
         for name in names {
             let name = public_name(name);
-            let Some(spec) = self.catalog.get(name) else {
+            let Some(spec) = view.catalog.get(name) else {
                 return self.unavailable(name);
             };
             let read = spec["annotations"]["readOnlyHint"] == true;
@@ -203,12 +275,13 @@ impl McpServer {
     }
     /// Say why a tool is missing, so the agent asks for the right change.
     fn unavailable(&self, name: &str) -> Value {
-        if self.scope.restricted
+        let scope = &self.view().scope;
+        if scope.restricted
             && !crate::coordination_call(&catalog::engine_args(name, &mut json!({})), &json!({}))
         {
             return crate::denied();
         }
-        let Some(reason) = self.scope.excluded(name) else {
+        let Some(reason) = scope.excluded(name) else {
             let known = catalog::known(name);
             return refusal(
                 if known { "tool_denied" } else { "unknown_tool" },
@@ -238,13 +311,17 @@ impl McpServer {
         out
     }
     fn dispatch(&self, name: &str, arguments: &Value, children: &mut Vec<String>) -> Value {
-        let Some(spec) = self.catalog.get(name) else {
+        if let Some(failed) = self.recheck(name) {
+            return failed;
+        }
+        let view = self.view();
+        let Some(spec) = view.catalog.get(name) else {
             return self.unavailable(name);
         };
         if !self.advertised(name) {
             return deferred(name);
         }
-        if self.scope.restricted && !crate::coordination_call(name, arguments) {
+        if view.scope.restricted && !crate::coordination_call(name, arguments) {
             return crate::denied();
         }
         if let Err(e) = contracts::validate(&spec["inputSchema"], arguments) {
@@ -258,7 +335,11 @@ impl McpServer {
             let mut seen = vec![];
             for step in args["steps"].as_array_mut().unwrap() {
                 let child = public_name(step["tool"].as_str().unwrap()).to_owned();
-                let Some(child_spec) = self.catalog.get(&child) else {
+                if let Some(failed) = self.recheck(&child) {
+                    return failed;
+                }
+                let view = self.view();
+                let Some(child_spec) = view.catalog.get(&child) else {
                     let mut out = self.unavailable(&child);
                     let id = step["id"].as_str().unwrap_or_default();
                     let reason = out["error"]["message"].as_str().unwrap_or_default();
@@ -293,7 +374,9 @@ impl McpServer {
                     return self.bad_step(
                         step,
                         &child,
-                        &format!("$ref {missing} must name an earlier step's result field"),
+                        &format!(
+                            "$ref {missing} must name an earlier step's result field, as step.data.field"
+                        ),
                     );
                 }
                 seen.push(step["id"].as_str().unwrap_or_default().to_owned());
@@ -339,6 +422,9 @@ impl McpServer {
                 .and_then(Value::as_array_mut)
         {
             for (row, child) in rows.iter_mut().zip(children.iter()) {
+                if child == "get_workspace" {
+                    self.adopt(&row["result"]);
+                }
                 row["tool"] = json!(child);
             }
         }
@@ -392,7 +478,7 @@ fn valid_step(schema: &Value, value: &Value, path: &str, allow_ref: bool) -> Res
             ))
         };
     }
-    if !value.to_string().contains(r#""$ref""#) {
+    if !has_ref(value) {
         return contracts::validate(schema, value)
             .map_err(|e| e.message.replacen("arguments", path, 1));
     }
@@ -425,9 +511,17 @@ fn valid_step(schema: &Value, value: &Value, path: &str, allow_ref: bool) -> Res
             }
             Ok(())
         }
-        Value::Array(items) if schema["type"] == "array" => items
-            .iter()
-            .try_for_each(|item| valid_step(&schema["items"], item, path, true)),
+        Value::Array(items) if schema["type"] == "array" => {
+            let count = items.len() as u64;
+            if schema["minItems"].as_u64().is_some_and(|min| count < min)
+                || schema["maxItems"].as_u64().is_some_and(|max| count > max)
+            {
+                return Err(format!("{path}: item count out of range"));
+            }
+            items
+                .iter()
+                .try_for_each(|item| valid_step(&schema["items"], item, path, true))
+        }
         _ => Err(format!(
             "{path}: expected {}",
             schema["type"].as_str().unwrap_or("value")
@@ -435,13 +529,27 @@ fn valid_step(schema: &Value, value: &Value, path: &str, allow_ref: bool) -> Res
     }
 }
 
-/// The first reference that no earlier step can satisfy.
-fn unknown_ref<'a>(value: &'a Value, seen: &[String]) -> Option<&'a str> {
+fn has_ref(value: &Value) -> bool {
     match value {
-        Value::Object(map) => match map.get("$ref").and_then(Value::as_str) {
-            Some(path) => {
-                let step = path.split_once('.').map_or("", |(step, _)| step);
-                (!seen.iter().any(|id| id == step)).then_some(path)
+        Value::Object(map) => map.contains_key("$ref") || map.values().any(has_ref),
+        Value::Array(items) => items.iter().any(has_ref),
+        _ => false,
+    }
+}
+
+/// The first reference that is malformed or that no earlier step can satisfy.
+fn unknown_ref(value: &Value, seen: &[String]) -> Option<String> {
+    match value {
+        Value::Object(map) => match map.get("$ref") {
+            Some(reference) => {
+                let mut parts = reference.as_str().unwrap_or_default().split('.');
+                let step = parts.next().unwrap_or_default();
+                let mut fields = parts.peekable();
+                let valid = map.len() == 1
+                    && seen.iter().any(|id| id == step)
+                    && fields.peek().is_some()
+                    && fields.all(|field| !field.is_empty());
+                (!valid).then(|| reference.to_string())
             }
             None => map.values().find_map(|v| unknown_ref(v, seen)),
         },
@@ -488,7 +596,12 @@ pub fn stage_upload(uploads: &Path, cv: &Value, read: &Value) -> anyhow::Result<
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
             .with_server_info(Implementation::new(
                 "job-harness",
                 env!("CARGO_PKG_VERSION"),
@@ -517,19 +630,23 @@ impl ServerHandler for McpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult {
-            tools: self.tools.as_ref().clone(),
+            tools: self.view().tools.clone(),
             ..Default::default()
         })
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tools.iter().find(|tool| tool.name == name).cloned()
+        self.view()
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .cloned()
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let arguments = request
             .arguments
@@ -545,6 +662,10 @@ impl ServerHandler for McpServer {
                         None,
                     )
                 })?;
+        // A client that ignores this still gets the right answer when it calls the tool.
+        if self.relist.swap(false, Ordering::Relaxed) {
+            let _ = context.peer.notify_tool_list_changed().await;
+        }
         Ok(if envelope["ok"] == true {
             CallToolResult::structured(envelope)
         } else {

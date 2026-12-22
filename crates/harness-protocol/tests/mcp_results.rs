@@ -1,6 +1,7 @@
 //! Results, refusals and scopes an agent sees, on synthetic workspaces.
 use harness_core::{contracts, workspace};
 use job_harness_protocol::mcp::{Filters, McpServer, project};
+use rmcp::ServerHandler;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -155,6 +156,56 @@ fn shortened_pages_continue_without_losing_rows() {
         assert_eq!(seen.len(), 30);
         assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 30);
     }
+}
+
+#[test]
+fn a_small_share_never_skips_a_row() {
+    for bytes in [100, 300, 900, 2500] {
+        let dir = ledger(json!({}));
+        let server = open(dir.path(), Filters::default());
+        for i in 0..12 {
+            let tracking = json!({"company":format!("Fictional {i}"),"stage":"saved","next_action":"Review","checked":"2026-10-12","vacancy_url":format!("https://jobs.example.test/{i}/{}","x".repeat(bytes))});
+            let text = format!("# Fictional {i} — Engineer\n\n<!-- tracking\n{tracking}\n-->\n");
+            std::fs::write(dir.path().join(format!("applications/r{i:02}.md")), text).unwrap();
+        }
+        let read = |id: String, offset: u64| json!({"id":id,"tool":"find_application","arguments":{"limit":10,"offset":offset}});
+        let steps: Vec<_> = (0..20).map(|i| read(format!("s{i}"), 0)).collect();
+        let data = ok(&server, "query_batch", json!({"steps":steps}));
+        for row in data["results"].as_array().unwrap() {
+            let mut page = row["result"]["data"].clone();
+            let mut seen = vec![];
+            loop {
+                for found in page["matches"].as_array().into_iter().flatten() {
+                    seen.push(found["record_path"].as_str().unwrap().to_owned());
+                }
+                let Some(next) = page["page"]["next_offset"].as_u64() else {
+                    break;
+                };
+                assert_eq!(next, seen.len() as u64, "{bytes}: {page}");
+                page = ok(
+                    &server,
+                    "find_application",
+                    json!({"limit":10,"offset":next}),
+                );
+            }
+            assert_eq!(seen.len(), 12, "{bytes}");
+        }
+    }
+}
+
+#[test]
+fn shortened_note_pages_say_there_is_more() {
+    let dir = ledger(json!({}));
+    let server = open(dir.path(), Filters::default());
+    for i in 0..60 {
+        let args = json!({"text":format!("Synthetic {i}"),"source_kind":"personal_notes","source_label":format!("{i} {}","x".repeat(240)),"idempotency_key":format!("n{i}")});
+        ok(&server, "save_note", args);
+    }
+    let data = ok(&server, "list_notes", json!({"limit":100}));
+    let shown = data["notes"].as_array().unwrap().len();
+    assert!(shown < 60);
+    assert_eq!(data["page"]["has_more"], true, "{}", data["page"]);
+    assert_eq!(data["page"]["next_offset"], shown);
 }
 
 #[test]
@@ -479,6 +530,21 @@ fn batch_errors_name_the_step_tool_and_field() {
             json!({"run_id":{"$ref":"later.data.run_id"},"answer":"x","idempotency_key":"q"}),
             "earlier step",
         ),
+        (
+            "pause_run",
+            json!({"run_id":first,"question":"x","context":"x","options":[first,"2","3","4","5","6","7","8","9","10","11"],"idempotency_key":"p"}),
+            "item count",
+        ),
+        (
+            "record_event",
+            json!({"run_id":first,"kind":"mail_reviewed","summary":"x","evidence":[{"$ref":"go."}],"idempotency_key":"e"}),
+            "earlier step",
+        ),
+        (
+            "record_archive_outcome",
+            json!({"run_id":first,"plan_id":"a".repeat(64),"expected_plan_sha256":"a".repeat(64),"results":[{"action_id":"a".repeat(64),"outcome":"failed","observed_labels":{"m":{"$ref":5}}}],"idempotency_key":"o"}),
+            "earlier step",
+        ),
     ] {
         let out = server.invoke(
             "execute_batch",
@@ -495,6 +561,11 @@ fn batch_errors_name_the_step_tool_and_field() {
         }
     }
     assert_eq!(ok(&server, "list_events", json!({}))["page"]["total"], 0);
+    // "$ref" as plain text is not a reference.
+    let find = |id: &str| json!({"steps":[{"id":id,"tool":"find_application","arguments":{"query":"$ref"}}]});
+    ok(&server, "query_batch", find("a"));
+    let long = server.invoke("query_batch", &find(&"x".repeat(101)));
+    assert_eq!(long["error"]["code"], "invalid_arguments");
 }
 
 #[test]
@@ -559,6 +630,65 @@ fn a_failed_startup_read_does_not_hide_permits() {
         &json!({"attempt_id":"none","idempotency_key":"b"}),
     );
     assert_ne!(out["error"]["code"], "tool_denied", "{out}");
+}
+
+#[test]
+fn permission_changes_apply_without_a_restart() {
+    let dir = ledger(json!({}));
+    let file = dir.path().join("config/career-ledger.json");
+    let set = |permissions: Value| {
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        config["permissions"] = permissions;
+        if config["permissions"].is_null() {
+            config.as_object_mut().unwrap().remove("permissions");
+        }
+        std::fs::write(&file, config.to_string()).unwrap();
+    };
+    let listed = |server: &McpServer, name: &str| server.get_tool(name).is_some();
+    let submit = json!({"attempt_id":"none","idempotency_key":"b"});
+    let denied = |server: &McpServer| {
+        server.invoke("begin_submission", &submit)["error"]["code"] == "tool_denied"
+    };
+    let server = open(dir.path(), Filters::default());
+    let batched = open(dir.path(), Filters::default());
+    let restricted = McpServer::with_policy(dir.path(), "full", &specs(), true).unwrap();
+    let reader = open(
+        dir.path(),
+        Filters {
+            read_only: true,
+            ..Default::default()
+        },
+    );
+    assert!(denied(&server) && !listed(&server, "begin_submission"));
+
+    set(json!({"auto_apply_portal":true}));
+    // The first call after the change reaches the engine; other permits stay off.
+    assert!(!denied(&server) && listed(&server, "begin_submission"));
+    assert!(!listed(&server, "begin_mail_archive"));
+    // Reading the workspace is enough, directly or in a batch.
+    let step = json!({"steps":[{"id":"a","tool":"get_workspace","arguments":{}}]});
+    ok(&batched, "query_batch", step);
+    assert!(listed(&batched, "begin_submission"));
+    // Launch filters still win.
+    for server in [&restricted, &reader] {
+        ok(server, "get_workspace", json!({}));
+        assert!(denied(server) && !listed(server, "begin_submission"));
+    }
+
+    set(json!({"auto_apply_portal":false}));
+    ok(&server, "get_workspace", json!({}));
+    assert!(denied(&server) && !listed(&server, "begin_submission"));
+    // A missing block is off, as the engine reads it.
+    set(Value::Null);
+    ok(&server, "get_workspace", json!({}));
+    assert!(denied(&server) && !listed(&server, "begin_submission"));
+    // A failed read reports its own error, not a setting it could not see.
+    let broken = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace(r#""timezone":""#, r#""timezone":"no/"#);
+    std::fs::write(&file, broken).unwrap();
+    let failed = server.invoke("begin_submission", &submit);
+    assert!(failed.to_string().contains("timezone"), "{failed}");
 }
 
 /// Every tool's toolset and hints. Changing one is a deliberate edit here.

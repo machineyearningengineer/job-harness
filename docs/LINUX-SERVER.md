@@ -226,7 +226,7 @@ curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/job-harness
 Nothing running is interrupted:
 
 - The agent host notices its binary was replaced. Once no turn is running it refuses new work for a moment, stops with status 75, and systemd starts the new build. Connected chats (`jh acp`) wait up to a minute for it and carry on: each session reopens with the same directory and MCP servers, without its history sent again. A host can also hang up on a chat that reads too slowly; `jh acp` then attaches to the same host again, without repeating an event, and its open prompt still gets its answer.
-- A ledger call made while `jh serve` restarts waits up to 30 seconds for it.
+- A ledger call made while `jh serve` restarts waits up to 30 seconds for it. In an MCP session, calls soon after an outage that long wait only about two seconds.
 
 Pin a version with `JOB_HARNESS_VERSION=v0.6.0` before `sh`. If the ledger and binary disagree on format, every command says which version the ledger needs; nothing is converted automatically.
 

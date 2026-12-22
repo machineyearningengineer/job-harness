@@ -20,10 +20,10 @@ use std::{
     convert::Infallible,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 
@@ -284,6 +284,15 @@ pub struct Client {
     endpoint: String,
     /// How long a call waits for a server that is not listening, as while it restarts.
     wait: Duration,
+    /// The outage in progress. Calls share its wait instead of each starting over.
+    outage: Arc<Mutex<Option<Outage>>>,
+}
+
+#[derive(Clone, Copy)]
+struct Outage {
+    since: Instant,
+    /// The latest attempt that found no server.
+    seen: Instant,
 }
 
 impl Client {
@@ -306,15 +315,34 @@ impl Client {
                 .build()?,
             endpoint: format!("unix:{path}"),
             wait: Duration::from_secs(30),
+            outage: Arc::default(),
         })
     }
 
+    fn outage(&self) -> std::sync::MutexGuard<'_, Option<Outage>> {
+        self.outage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Note a failed connection and say when its outage began. After a quiet spell as long
+    /// as `wait` the server may have been back since, so that starts a new outage.
+    fn down_since(&self, started: Instant) -> Instant {
+        let mut outage = self.outage();
+        let since = match *outage {
+            Some(last) if last.seen.elapsed() < self.wait => last.since,
+            _ => started,
+        };
+        let seen = Instant::now();
+        *outage = Some(Outage { since, seen });
+        since
+    }
+
     /// The server's envelope. A call no server took, as while one restarts, is sent
-    /// again for up to `wait`. Without an envelope, a 4xx is the request's fault and is
+    /// again for up to `wait`. Once an outage has lasted that long, calls that follow it
+    /// closely retry only briefly. Without an envelope, a 4xx is the request's fault and is
     /// not retried; anything else is `remote_unavailable`.
     pub async fn call(&self, tool: &str, arguments: &Value) -> Value {
         let arguments = with_session(tool, arguments, |name| std::env::var(name).ok());
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let response = loop {
             let response = self
                 .http
@@ -323,10 +351,17 @@ impl Client {
                 .send()
                 .await;
             match response {
-                Err(err) if err.is_connect() && started.elapsed() < self.wait => {
+                Err(err) if err.is_connect() => {
+                    let since = self.down_since(started);
+                    if since.elapsed() >= self.wait && started.elapsed() >= self.wait / 15 {
+                        break Err(err);
+                    }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                response => break response,
+                response => {
+                    *self.outage() = None;
+                    break response;
+                }
             }
         };
         match response {
@@ -492,6 +527,44 @@ mod tests {
         let err = serve(dir.path(), "127.0.0.1:7420", None).await.unwrap_err();
         assert!(err.to_string().contains("unix:PATH"), "{err}");
         assert!(Client::new("http://127.0.0.1:7420").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_outage_is_waited_out_once_and_ends_when_the_server_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger");
+        harness_core::workspace::initialize(&ledger).unwrap();
+        let socket = dir.path().join("serve.sock");
+        let mut client = Client::new(&format!("unix:{}", socket.display())).unwrap();
+        client.wait = Duration::from_secs(3);
+        let timed = async |client: Client| {
+            let started = Instant::now();
+            let out = client.call("bootstrap", &json!({})).await;
+            (out, started.elapsed())
+        };
+        let (out, first) = timed(client.clone()).await;
+        assert_eq!(out["error"]["code"], "remote_unavailable");
+        assert!(first >= client.wait, "{first:?}");
+        // Clones share the outage, as an MCP server's calls do.
+        let (out, second) = timed(client.clone()).await;
+        assert_eq!(out["error"]["code"], "remote_unavailable");
+        assert!(second < client.wait / 2, "{second:?}");
+        let (app, _watcher) = router(&ledger).unwrap();
+        let listener = bind_unix(&socket, 0o600).unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+        assert_eq!(timed(client.clone()).await.0["ok"], true);
+        assert!(client.outage().is_none());
+        serving.abort();
+        let _ = serving.await;
+        // A call given up during one outage must not shorten the wait for a later restart.
+        client.wait = Duration::from_secs(2);
+        let given_up = tokio::time::timeout(Duration::from_millis(300), timed(client.clone()));
+        assert!(given_up.await.is_err() && client.outage().is_some());
+        tokio::time::sleep(client.wait + Duration::from_millis(200)).await;
+        let (out, later) = timed(client.clone()).await;
+        assert_eq!(out["error"]["code"], "remote_unavailable");
+        assert!(later >= client.wait, "{later:?}");
     }
 
     #[cfg(unix)]

@@ -188,13 +188,21 @@ fn description(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-/// What this session was launched with. The catalog and every refusal come from here.
+/// What this session was launched with and the permissions last read. The catalog and every refusal come from here.
 #[derive(Clone)]
 pub(super) struct Scope {
-    /// The workspace's own flags, or null when they could not be read at startup.
+    /// The workspace's own flags, or null until they can be read.
     pub permissions: Value,
     pub restricted: bool,
     pub filters: Filters,
+}
+/// The permissions in a workspace read: null if it failed, all off if it has no such block.
+pub(super) fn permissions(boot: &Value) -> Value {
+    let settings = &boot["data"]["settings"];
+    match &settings["permissions"] {
+        Value::Null if boot["ok"] == true && settings.is_object() => json!({}),
+        found => found.clone(),
+    }
 }
 /// A one-shot tool and the permission flags of which it needs one.
 fn permits(name: &str) -> &'static [&'static str] {
@@ -219,8 +227,16 @@ pub(super) fn page_arg(name: &str) -> Option<&'static str> {
     }
 }
 impl Scope {
-    /// Why this session leaves a tool out, and what would change that.
-    pub fn excluded(&self, name: &str) -> Option<(String, &'static str)> {
+    /// Whether the workspace switches off this one-shot tool. Unknown permissions do not:
+    /// the engine checks them again on every call.
+    pub fn unpermitted(&self, name: &str) -> bool {
+        let flags = permits(name);
+        !flags.is_empty()
+            && !self.permissions.is_null()
+            && !flags.iter().any(|flag| self.permissions[flag] == true)
+    }
+    /// Why this session's launch options leave a tool out, and what would change that.
+    pub fn filtered(&self, name: &str) -> Option<(String, &'static str)> {
         if name == "daily_update" {
             return Some((
                 "daily_update is a CLI name.".into(),
@@ -248,18 +264,20 @@ impl Scope {
                 "To use it, the user adds that toolset to the MCP server's launch options and restarts it.",
             ));
         }
-        let flags = permits(name);
-        // Unknown permissions stay listed: the engine checks them again on every call.
-        if !flags.is_empty()
-            && !self.permissions.is_null()
-            && !flags.iter().any(|flag| self.permissions[flag] == true)
-        {
+        None
+    }
+    /// Why this session leaves a tool out, and what would change that.
+    pub fn excluded(&self, name: &str) -> Option<(String, &'static str)> {
+        if let Some(reason) = self.filtered(name) {
+            return Some(reason);
+        }
+        if self.unpermitted(name) {
             return Some((
                 format!(
-                    "{name} was not permitted when this session started: config permissions.{} was not true.",
-                    flags.join(" or permissions.")
+                    "{name} is not permitted: config permissions.{} is not true.",
+                    permits(name).join(" or permissions.")
                 ),
-                "Leave the prepared work for the candidate. Only they can change this setting, then restart the MCP server.",
+                "Leave the prepared work for the candidate. Only they can change this setting. Call get_workspace once they have; no restart is needed.",
             ));
         }
         None
@@ -312,6 +330,11 @@ impl Scope {
                 if matches!(name, "read_artifact" | "read_record") {
                     input["properties"]["offset"] =
                         json!({"type":"integer","minimum":0,"maximum":14000000});
+                }
+                if name.ends_with("_batch") {
+                    // Every result repeats its step's id, so twenty must fit in one response.
+                    input["properties"]["steps"]["items"]["properties"]["id"]["maxLength"] =
+                        json!(100);
                 }
                 if name == "get_run" {
                     input["properties"]["checkpoint_offset"] =
