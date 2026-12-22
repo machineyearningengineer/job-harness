@@ -13,7 +13,7 @@ Leave `preferred_browser` null in `config/career-ledger.json` to prefer a connec
 
 ## Pause one application
 
-For isolation, pass the same record path to every command. The path selects a persistent profile by digest. It grants no authority. Existing per-run sessions still accept `--run-id ID` instead.
+For isolation, pass the same record path to every command. The path selects a persistent profile by digest. It grants no authority. Per-run sessions accept `--run-id ID` instead: 1 to 43 lower-case letters, digits or hyphens, such as a ledger-generated run ID. A run ID with capitals or underscores is refused, because Relay's grants cover only sessions named that way; a profile already made under such a name stays in Relay's folder, untouched.
 
 ```sh
 # Browser host, separate processes
@@ -31,7 +31,7 @@ browser-relay grant --agent job-harness
 browser-relay grant --agent job-harness-watch --observe
 ```
 
-A grant covers every session on the host, including the one each application gets, and lasts 90 days unless you pass `--days N` (at most 366). `browser-relay grants` shows when each expires; run the same `grant` command again to renew it. Only sessions named with lower-case letters, digits and hyphens can use a grant, so pick run IDs without capitals or underscores. Relays without grants ignore the name.
+A grant covers every eligible session on the host (one named in lower-case letters, digits and hyphens), including the one each application gets, and lasts 90 days unless you pass `--days N` (at most 366). `browser-relay grants` shows when each expires; run the same `grant` command again to renew it. Relays without grants ignore the name.
 
 Omit `--ssh` locally. Use `--identity PATH` with SSH when needed. Watch subscribes to MCP Events, checks for an existing pause (`get_status`, or `browser_status` on an older Relay) and prints an alert. macOS and Linux also attempt a desktop notification. With `--open` it also opens the matching viewer on each pause, one at a time, and keeps listening. It exits only when the session disconnects or Relay answers neither status name, so run it under a service manager that restarts it. Use `jh browser view` to connect directly.
 

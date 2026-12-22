@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`jh browser --run-id` takes lower-case letters, digits and hyphens only.** Relay's grants cover only sessions named that way. Ledger-generated run IDs already fit; a run ID restored from an older workspace backup may not, so pick a new, unused one. A browser profile made earlier under a run ID with capitals or underscores stays in Relay's folder, untouched; `--browser NAME` still opens it, though no grant can cover it once Relay enforces grants.
 - **Browser routes name their agent for Relay's grants.** `jh browser mcp` sets `BROWSER_RELAY_AGENT=job-harness`, and `jh browser watch` and `jh browser status` set `job-harness-watch`, unless you set one. Update Job Harness before Relay starts enforcing grants, then run `browser-relay grant --agent job-harness` and `browser-relay grant --agent job-harness-watch --observe` on the browser host. Older Relays ignore the variable.
 
 ## 0.8.1 — MCP results you can rely on
