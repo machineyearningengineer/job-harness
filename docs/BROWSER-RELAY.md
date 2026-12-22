@@ -24,6 +24,15 @@ jh browser mcp --application applications/example.md  # agent's stdio command
 jh browser watch --application applications/example.md --ssh user@host --open
 ```
 
+`jh browser mcp` speaks to Relay as the agent `job-harness`, and `jh browser watch` and `jh browser status` as `job-harness-watch`, through `BROWSER_RELAY_AGENT` (a name you set yourself is kept). A Relay with built-in grants serves only agents a person granted, so grant both on the browser host:
+
+```sh
+browser-relay grant --agent job-harness
+browser-relay grant --agent job-harness-watch --observe
+```
+
+A grant covers every session on the host, including the one each application gets, and lasts 90 days unless you pass `--days N` (at most 366). `browser-relay grants` shows when each expires; run the same `grant` command again to renew it. Only sessions named with lower-case letters, digits and hyphens can use a grant, so pick run IDs without capitals or underscores. Relays without grants ignore the name.
+
 Omit `--ssh` locally. Use `--identity PATH` with SSH when needed. Watch subscribes to MCP Events, checks for an existing pause (`get_status`, or `browser_status` on an older Relay) and prints an alert. macOS and Linux also attempt a desktop notification. With `--open` it also opens the matching viewer on each pause, one at a time, and keeps listening. It exits only when the session disconnects or Relay answers neither status name, so run it under a service manager that restarts it. Use `jh browser view` to connect directly.
 
 Inspect, use the current epoch and one-use ticket, then call `hand_off` (`browser_handoff` on older Relay) with the epoch and a purpose of `authentication` or `question`. No private text belongs in a notification. The agent can keep preparing other roles in the same run while this browser waits. Use independent sessions within the concurrency limit. Only use `wait: true` for blocking handback or a dedicated approval client.

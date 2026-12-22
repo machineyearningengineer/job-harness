@@ -1107,3 +1107,44 @@ fn a_pinned_browser_is_what_agents_get_and_nothing_else_follows_it() {
     assert_eq!(jh(&["pin"]).1, r#"{"pinned":null}"#);
     assert_eq!(jh(&["mcp"]).1, "mcp --session jobs");
 }
+
+#[cfg(unix)]
+#[test]
+fn each_browser_route_names_its_agent_and_keeps_one_already_set() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // A stand-in Relay that reports the agent it was launched for.
+    std::fs::write(
+        bin.join("browser-relay"),
+        "#!/bin/sh\necho \"${BROWSER_RELAY_AGENT:-none} $1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("browser-relay"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let jh = |args: &[&str], agent: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_job-harness"));
+        cmd.arg("browser")
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env_remove("BROWSER_RELAY_AGENT")
+            .stdin(Stdio::null());
+        if let Some(agent) = agent {
+            cmd.env("BROWSER_RELAY_AGENT", agent);
+        }
+        let out = cmd.output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    jh(&["pin"], None);
+    assert_eq!(jh(&["mcp"], None), "job-harness mcp");
+    assert_eq!(jh(&["status"], None), "job-harness-watch status");
+    assert_eq!(jh(&["view", "--no-open"], None), "none view");
+    assert_eq!(jh(&["mcp"], Some("desk-claude")), "desk-claude mcp");
+    assert_eq!(jh(&["status"], Some("desk-claude")), "desk-claude status");
+}

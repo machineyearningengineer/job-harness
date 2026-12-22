@@ -187,6 +187,18 @@ impl Browser {
         let mut cmd = Command::new("browser-relay");
         cmd.arg(action.to_possible_value().unwrap().get_name())
             .args(["--session", &name]);
+        // The agent this route speaks for, as `browser-relay grant --agent NAME`
+        // names it on the browser host: a name, not a credential. Watch and
+        // status only observe, so they share a name a person can grant
+        // `--observe`. A name already set is kept. Relays without grants
+        // ignore the variable.
+        if std::env::var_os(RELAY_AGENT).is_none() {
+            match self.action {
+                Action::Mcp => cmd.env(RELAY_AGENT, MCP_AGENT),
+                Action::Watch | Action::Status => cmd.env(RELAY_AGENT, WATCH_AGENT),
+                _ => &mut cmd,
+            };
+        }
         if let Some(ssh) = &self.ssh {
             cmd.arg("--ssh").arg(ssh);
         }
@@ -377,6 +389,11 @@ fn hide_workflows(line: &[u8]) -> Option<Vec<u8>> {
         out
     })
 }
+
+/// Browser Relay's variable naming the agent a client speaks for.
+const RELAY_AGENT: &str = "BROWSER_RELAY_AGENT";
+const MCP_AGENT: &str = "job-harness";
+const WATCH_AGENT: &str = "job-harness-watch";
 
 fn mcp(mut cmd: Command) -> anyhow::Result<()> {
     let mut child = cmd
