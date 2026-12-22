@@ -196,6 +196,14 @@ pub(super) struct Scope {
     pub restricted: bool,
     pub filters: Filters,
 }
+/// The permissions in a workspace read: null if it failed, all off if it has no such block.
+pub(super) fn permissions(boot: &Value) -> Value {
+    let settings = &boot["data"]["settings"];
+    match &settings["permissions"] {
+        Value::Null if boot["ok"] == true && settings.is_object() => json!({}),
+        found => found.clone(),
+    }
+}
 /// A one-shot tool and the permission flags of which it needs one.
 fn permits(name: &str) -> &'static [&'static str] {
     match name {
@@ -227,8 +235,8 @@ impl Scope {
             && !self.permissions.is_null()
             && !flags.iter().any(|flag| self.permissions[flag] == true)
     }
-    /// Why this session leaves a tool out, and what would change that.
-    pub fn excluded(&self, name: &str) -> Option<(String, &'static str)> {
+    /// Why this session's launch options leave a tool out, and what would change that.
+    pub fn filtered(&self, name: &str) -> Option<(String, &'static str)> {
         if name == "daily_update" {
             return Some((
                 "daily_update is a CLI name.".into(),
@@ -255,6 +263,13 @@ impl Scope {
                 ),
                 "To use it, the user adds that toolset to the MCP server's launch options and restarts it.",
             ));
+        }
+        None
+    }
+    /// Why this session leaves a tool out, and what would change that.
+    pub fn excluded(&self, name: &str) -> Option<(String, &'static str)> {
+        if let Some(reason) = self.filtered(name) {
+            return Some(reason);
         }
         if self.unpermitted(name) {
             return Some((

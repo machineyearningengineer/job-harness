@@ -639,6 +639,9 @@ fn permission_changes_apply_without_a_restart() {
     let set = |permissions: Value| {
         let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         config["permissions"] = permissions;
+        if config["permissions"].is_null() {
+            config.as_object_mut().unwrap().remove("permissions");
+        }
         std::fs::write(&file, config.to_string()).unwrap();
     };
     let listed = |server: &McpServer, name: &str| server.get_tool(name).is_some();
@@ -675,6 +678,17 @@ fn permission_changes_apply_without_a_restart() {
     set(json!({"auto_apply_portal":false}));
     ok(&server, "get_workspace", json!({}));
     assert!(denied(&server) && !listed(&server, "begin_submission"));
+    // A missing block is off, as the engine reads it.
+    set(Value::Null);
+    ok(&server, "get_workspace", json!({}));
+    assert!(denied(&server) && !listed(&server, "begin_submission"));
+    // A failed read reports its own error, not a setting it could not see.
+    let broken = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace(r#""timezone":""#, r#""timezone":"no/"#);
+    std::fs::write(&file, broken).unwrap();
+    let failed = server.invoke("begin_submission", &submit);
+    assert!(failed.to_string().contains("timezone"), "{failed}");
 }
 
 /// Every tool's toolset and hints. Changing one is a deliberate edit here.

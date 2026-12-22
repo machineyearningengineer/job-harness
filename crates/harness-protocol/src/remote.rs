@@ -284,8 +284,15 @@ pub struct Client {
     endpoint: String,
     /// How long a call waits for a server that is not listening, as while it restarts.
     wait: Duration,
-    /// When this outage was first noticed. Calls share its wait instead of each starting over.
-    down_since: Arc<Mutex<Option<Instant>>>,
+    /// The outage in progress. Calls share its wait instead of each starting over.
+    outage: Arc<Mutex<Option<Outage>>>,
+}
+
+#[derive(Clone, Copy)]
+struct Outage {
+    since: Instant,
+    /// The latest attempt that found no server.
+    seen: Instant,
 }
 
 impl Client {
@@ -308,19 +315,30 @@ impl Client {
                 .build()?,
             endpoint: format!("unix:{path}"),
             wait: Duration::from_secs(30),
-            down_since: Arc::default(),
+            outage: Arc::default(),
         })
     }
 
-    fn outage(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
-        self.down_since
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn outage(&self) -> std::sync::MutexGuard<'_, Option<Outage>> {
+        self.outage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Note a failed connection and say when its outage began. After a quiet spell as long
+    /// as `wait` the server may have been back since, so that starts a new outage.
+    fn down_since(&self, started: Instant) -> Instant {
+        let mut outage = self.outage();
+        let since = match *outage {
+            Some(last) if last.seen.elapsed() < self.wait => last.since,
+            _ => started,
+        };
+        let seen = Instant::now();
+        *outage = Some(Outage { since, seen });
+        since
     }
 
     /// The server's envelope. A call no server took, as while one restarts, is sent
-    /// again for up to `wait`. Once an outage has lasted that long, later calls retry only
-    /// briefly until one gets through. Without an envelope, a 4xx is the request's fault and is
+    /// again for up to `wait`. Once an outage has lasted that long, calls that follow it
+    /// closely retry only briefly. Without an envelope, a 4xx is the request's fault and is
     /// not retried; anything else is `remote_unavailable`.
     pub async fn call(&self, tool: &str, arguments: &Value) -> Value {
         let arguments = with_session(tool, arguments, |name| std::env::var(name).ok());
@@ -334,7 +352,7 @@ impl Client {
                 .await;
             match response {
                 Err(err) if err.is_connect() => {
-                    let since = *self.outage().get_or_insert(started);
+                    let since = self.down_since(started);
                     if since.elapsed() >= self.wait && started.elapsed() >= self.wait / 15 {
                         break Err(err);
                     }
@@ -538,6 +556,15 @@ mod tests {
         assert_eq!(timed(client.clone()).await.0["ok"], true);
         assert!(client.outage().is_none());
         serving.abort();
+        let _ = serving.await;
+        // A call given up during one outage must not shorten the wait for a later restart.
+        client.wait = Duration::from_secs(2);
+        let given_up = tokio::time::timeout(Duration::from_millis(300), timed(client.clone()));
+        assert!(given_up.await.is_err() && client.outage().is_some());
+        tokio::time::sleep(client.wait + Duration::from_millis(200)).await;
+        let (out, later) = timed(client.clone()).await;
+        assert_eq!(out["error"]["code"], "remote_unavailable");
+        assert!(later >= client.wait, "{later:?}");
     }
 
     #[cfg(unix)]

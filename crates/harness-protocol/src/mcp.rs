@@ -143,7 +143,7 @@ impl McpServer {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(matches!(profile, "focused" | "full"), "Invalid profile");
         let scope = Scope {
-            permissions: boot["data"]["settings"]["permissions"].clone(),
+            permissions: catalog::permissions(boot),
             restricted: coordination_only,
             filters,
         };
@@ -183,13 +183,13 @@ impl McpServer {
     }
     /// Follow the permissions in a workspace read, so a changed setting needs no restart.
     fn adopt(&self, boot: &Value) {
-        let permissions = &boot["data"]["settings"]["permissions"];
+        let permissions = catalog::permissions(boot);
         let mut view = self.view.write().unwrap_or_else(PoisonError::into_inner);
-        if boot["ok"] != true || *permissions == view.scope.permissions {
+        if permissions.is_null() || permissions == view.scope.permissions {
             return;
         }
         let mut scope = view.scope.clone();
-        scope.permissions = permissions.clone();
+        scope.permissions = permissions;
         if let Ok(next) = View::new(scope, &self.profile, &self.specs) {
             let names = |view: &View| {
                 view.tools
@@ -204,11 +204,15 @@ impl McpServer {
         }
     }
     /// Read the workspace again before refusing a tool its permissions switched off.
-    fn recheck(&self, name: &str) {
+    /// Returns the read's own error, because the setting is then unknown.
+    fn recheck(&self, name: &str) -> Option<Value> {
         let scope = &self.view().scope;
-        if !scope.restricted && scope.unpermitted(name) {
-            self.backend("bootstrap", &json!({}));
+        if scope.restricted || scope.filtered(name).is_some() || !scope.unpermitted(name) {
+            return None;
         }
+        let mut boot = self.backend("bootstrap", &json!({}));
+        self.clean(&mut boot);
+        (boot["ok"] != true).then_some(boot)
     }
 
     fn advertised(&self, name: &str) -> bool {
@@ -217,7 +221,9 @@ impl McpServer {
     fn inspect(&self, args: &Value) -> Value {
         let schemas = args["include_schemas"] == true;
         for name in args["names"].as_array().into_iter().flatten() {
-            self.recheck(public_name(name.as_str().unwrap_or_default()));
+            if let Some(failed) = self.recheck(public_name(name.as_str().unwrap_or_default())) {
+                return failed;
+            }
         }
         let view = self.view();
         let mut rows = vec![];
@@ -305,7 +311,9 @@ impl McpServer {
         out
     }
     fn dispatch(&self, name: &str, arguments: &Value, children: &mut Vec<String>) -> Value {
-        self.recheck(name);
+        if let Some(failed) = self.recheck(name) {
+            return failed;
+        }
         let view = self.view();
         let Some(spec) = view.catalog.get(name) else {
             return self.unavailable(name);
@@ -327,7 +335,9 @@ impl McpServer {
             let mut seen = vec![];
             for step in args["steps"].as_array_mut().unwrap() {
                 let child = public_name(step["tool"].as_str().unwrap()).to_owned();
-                self.recheck(&child);
+                if let Some(failed) = self.recheck(&child) {
+                    return failed;
+                }
                 let view = self.view();
                 let Some(child_spec) = view.catalog.get(&child) else {
                     let mut out = self.unavailable(&child);
