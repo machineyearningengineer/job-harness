@@ -187,6 +187,20 @@ impl Browser {
         let mut cmd = Command::new("browser-relay");
         cmd.arg(action.to_possible_value().unwrap().get_name())
             .args(["--session", &name]);
+        // The agent this route speaks for, as `browser-relay grant --agent NAME`
+        // names it on the browser host: a name, not a credential. Watch only
+        // observes, so it has its own name a person can grant `--observe`. A
+        // name already set is kept. Relays without grants ignore the variable.
+        if action == Action::Mcp && std::env::var_os(RELAY_AGENT).is_none() {
+            cmd.env(
+                RELAY_AGENT,
+                if self.action == Action::Watch {
+                    WATCH_AGENT
+                } else {
+                    MCP_AGENT
+                },
+            );
+        }
         if let Some(ssh) = &self.ssh {
             cmd.arg("--ssh").arg(ssh);
         }
@@ -378,6 +392,11 @@ fn hide_workflows(line: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// Browser Relay's variable naming the agent a client speaks for.
+const RELAY_AGENT: &str = "BROWSER_RELAY_AGENT";
+const MCP_AGENT: &str = "job-harness";
+const WATCH_AGENT: &str = "job-harness-watch";
+
 fn mcp(mut cmd: Command) -> anyhow::Result<()> {
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -555,6 +574,20 @@ mod tests {
         assert!(b.command().is_err());
         b.passkeys = false;
         assert_eq!(session, b.command().unwrap().get_args().nth(2).unwrap());
+        // Each route names its agent for Relay's grants; watch only observes.
+        let agent = |b: &Browser| {
+            b.command()
+                .unwrap()
+                .get_envs()
+                .find(|(k, _)| *k == RELAY_AGENT)
+                .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+        };
+        if std::env::var_os(RELAY_AGENT).is_none() {
+            assert_eq!(agent(&b).as_deref(), Some(WATCH_AGENT.as_ref()));
+            b.action = Action::Mcp;
+            assert_eq!(agent(&b).as_deref(), Some(MCP_AGENT.as_ref()));
+            b.action = Action::Watch;
+        }
         b.application = Some("applications/another.md".into());
         assert_ne!(session, b.command().unwrap().get_args().nth(2).unwrap());
         b.application = Some("applications/../escape.md".into());
