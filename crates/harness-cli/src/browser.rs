@@ -150,28 +150,27 @@ impl Browser {
             None => "jobs".into(),
             // Relay's grants cover only sessions named in lower case, digits
             // and hyphens (SEAM's Identity names), so run IDs keep to those.
-            // The ledger's own run IDs are lower-case UUIDs.
-            Some(id)
-                if (1..=43).contains(&id.len())
-                    && !(id.starts_with("app-") && id.len() == 28)
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
-            {
-                format!("jobs-{id}")
-            }
+            // Ledger-generated run IDs are lower-case UUIDs.
+            Some(id) if browser_run_id(id) => format!("jobs-{id}"),
             Some(id)
                 if (1..=43).contains(&id.len())
                     && id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
             {
+                // Suggest a form only when it is itself accepted.
+                let fit = id.to_ascii_lowercase().replace('_', "-");
+                let fit = fit.trim_start_matches('-');
+                let example = if browser_run_id(fit) {
+                    format!(", such as {fit} if no session of that name exists yet")
+                } else {
+                    String::new()
+                };
                 return Err(HarnessError::new(
                     "invalid_arguments",
                     format!(
-                    "Use a run ID of lower-case letters, digits and hyphens, such as {}. Browser Relay grants cover only sessions named that way. A browser profile already made for jobs-{id} stays in Relay's folder, untouched.",
-                    id.to_ascii_lowercase().replace('_', "-")
-                )
+                        "Use a run ID of lower-case letters, digits and hyphens{example}. Browser Relay grants cover only sessions named that way. Pick a name no other run uses, so each run keeps its own browser. A browser profile already made for jobs-{id} stays in Relay's folder, untouched."
+                    ),
                 )
                 .into());
             }
@@ -408,6 +407,17 @@ fn hide_workflows(line: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// A run ID `jh browser` accepts: one whose `jobs-` session Relay's grants
+/// can cover, and not an application session's reserved form.
+fn browser_run_id(id: &str) -> bool {
+    (1..=43).contains(&id.len())
+        && !id.starts_with('-')
+        && !(id.starts_with("app-") && id.len() == 28)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Browser Relay's variable naming the agent a client speaks for.
 const RELAY_AGENT: &str = "BROWSER_RELAY_AGENT";
 const MCP_AGENT: &str = "job-harness";
@@ -579,10 +589,28 @@ mod tests {
             b.run_id = Some(id.into());
             let err = b.command().unwrap_err().to_string();
             assert!(
-                err.contains("batch-1") && err.contains("untouched"),
+                err.contains("such as batch-1 ") && err.contains("untouched"),
                 "{err}"
             );
+            // The suggestion is accepted when retried.
+            b.run_id = Some("batch-1".into());
+            assert!(b.command().is_ok());
         }
+        // Never a suggestion that would itself be refused.
+        for (id, fit) in [
+            ("APP-0123456789abcdef01234567", None),
+            ("_trial", Some("trial")),
+            ("__", None),
+        ] {
+            b.run_id = Some(id.into());
+            let err = b.command().unwrap_err().to_string();
+            match fit {
+                Some(fit) => assert!(err.contains(&format!("such as {fit} ")), "{err}"),
+                None => assert!(!err.contains("such as"), "{err}"),
+            }
+        }
+        b.run_id = Some("-trial".into());
+        assert!(b.command().is_err());
         b.run_id = Some("../other".into());
         assert!(b.command().is_err());
         b.run_id = None;
