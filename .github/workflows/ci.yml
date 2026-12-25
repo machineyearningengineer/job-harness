@@ -113,7 +113,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       RELAY_COMMIT: c254bf58601358c3e11d5dd4affd8b42d83fb7a8
-      LATCH_COMMIT: e914f3ac0c61fb0c898bd62c479feb5d462d8d4b
+      LATCH_COMMIT: 9fb8cd5a07ebf6bd4ac349939746d4c3293563b4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
