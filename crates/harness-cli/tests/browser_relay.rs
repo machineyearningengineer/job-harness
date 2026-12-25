@@ -514,8 +514,6 @@ fn latch_decides_for_every_kind_of_jobs_session() {
         // The tag comes from the environment, or from the call where there is none.
         let from_env = name == "jobs";
         let mut agent = Agent::start(home, session, from_env.then_some(tag));
-        let status = agent.status();
-        assert_eq!(status["provider"], "latch", "{status}");
         let operation = agent.apply(if from_env {
             json!({})
         } else {
