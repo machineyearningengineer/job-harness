@@ -109,10 +109,11 @@ jobs:
   # `jh browser` against a real Browser Relay and Chromium. Moving RELAY_COMMIT is how
   # this repository adopts a newer Relay.
   browser-relay:
-    timeout-minutes: 20
+    timeout-minutes: 40
     runs-on: ubuntu-24.04
     env:
-      RELAY_COMMIT: 58c44b4b5c86c55c1c749d6cbacb691474b0ff3f
+      RELAY_COMMIT: c254bf58601358c3e11d5dd4affd8b42d83fb7a8
+      LATCH_COMMIT: 9fb8cd5a07ebf6bd4ac349939746d4c3293563b4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,6 +123,12 @@ jobs:
           repository: machineyearningengineer/browser-relay
           ref: ${{ env.RELAY_COMMIT }}
           path: .scratch/browser-relay
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: machineyearningengineer/latch
+          ref: ${{ env.LATCH_COMMIT }}
+          path: .scratch/latch
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -135,7 +142,8 @@ jobs:
             ~/.cargo/registry/cache
             target
             .scratch/browser-relay/target
-          key: browser-relay-${{ runner.os }}-${{ runner.arch }}-1.97.1-${{ env.RELAY_COMMIT }}-${{ hashFiles('Cargo.lock') }}
+            .scratch/latch/target
+          key: browser-relay-${{ runner.os }}-${{ runner.arch }}-1.97.1-${{ env.RELAY_COMMIT }}-${{ env.LATCH_COMMIT }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: browser-relay-${{ runner.os }}-${{ runner.arch }}-1.97.1-
       - name: Build Browser Relay and get its test Chromium
         working-directory: .scratch/browser-relay
@@ -148,11 +156,16 @@ jobs:
           PROFILE=debug npm run package -- "$RUNNER_TEMP/relay"
           echo "$RUNNER_TEMP/relay/bin" >> "$GITHUB_PATH"
           echo "BROWSER_RELAY_FULL=$(realpath bin/chrome)" >> "$GITHUB_ENV"
-      - name: Agents and watch on a real Relay
+      - name: Build latch
+        working-directory: .scratch/latch
+        run: |
+          cargo +1.97.1 build --locked -p latch-cli --bin latch
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - name: Agents and watch on a real Relay, with its own grants and with latch
         timeout-minutes: 10
         run: |
-          cargo +1.97.1 test --locked -p job-harness --test browser_relay -- --ignored --nocapture | tee "$RUNNER_TEMP/browser.log"
-          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/browser.log"
+          cargo +1.97.1 test --locked -p job-harness --test browser_relay -- --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/browser.log"
+          grep -q '^test result: ok. 2 passed' "$RUNNER_TEMP/browser.log"
   desktop:
     if: inputs.desktop
     timeout-minutes: 35

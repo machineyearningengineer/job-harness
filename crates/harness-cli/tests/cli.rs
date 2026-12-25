@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -341,7 +342,7 @@ fn host_default_roundtrip_and_invalid_input_are_json() {
     } else {
         "installed"
     });
-    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    support::install(&installed);
     let configured = Command::new(&installed)
         .current_dir(temp.path())
         .args(["configure", "--workspace", root.to_str().unwrap()])
@@ -406,7 +407,7 @@ fn source_default_ignores_live_environment_and_saved_settings() {
     } else {
         "copied"
     });
-    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    support::install(&installed);
     let in_checkout = Command::new(installed)
         .current_dir(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -536,7 +537,7 @@ fn windows_host_settings_use_appdata_and_preserve_drive_paths_with_spaces() {
     assert_eq!(output(run(&root, &["init"]))["ok"], true);
     let appdata = temp.path().join("Host Settings");
     let installed = temp.path().join("installed.exe");
-    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    support::install(&installed);
     let configured = Command::new(&installed)
         .current_dir(temp.path())
         .args(["configure", "--workspace"])
@@ -722,7 +723,7 @@ fn gated_mail_runs_only_when_the_owner_approves_the_ask() {
     let root = temp.path().join("workspace");
     assert_eq!(output(run(&root, &["init"]))["ok"], true);
     let installed = temp.path().join("installed");
-    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    support::install(&installed);
     let jh = |args: &[&str], env: &[(&str, &str)]| {
         let mut command = Command::new(&installed);
         command

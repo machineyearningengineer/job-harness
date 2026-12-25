@@ -33,7 +33,33 @@ browser-relay grant --agent job-harness-watch --observe
 
 A grant covers every eligible session on the host (one named in lower-case letters, digits and hyphens), including the one each application gets, and lasts 90 days unless you pass `--days N` (at most 366). `browser-relay grants` shows when each expires; run the same `grant` command again to renew it. Relays without grants ignore the name.
 
-A handoff also says which agent session asked for it. `jh browser mcp` passes `ACP_SESSION_TAG`, which `jh` sets for the agents it starts over ACP, or else the `org.job-harness/acp-session` key in the call's `_meta`. Relay reports it as `acpSession` in its control events. The tag is a label and grants nothing: an agent without a grant is refused whatever its tag.
+Every browser call also says which agent session made it. `jh browser mcp` passes `ACP_SESSION_TAG`, which `jh` sets for the agents it starts over ACP, or else the `org.job-harness/acp-session` key in the call's `_meta`. Relay reports it as `acpSession` in the control events of a handoff, and keeps it as `caller` with each action in the session's `operations.jsonl`. A tag is 1 to 128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit; Relay drops any other and still runs the call. It is a label and grants nothing: an agent without a grant is refused whatever its tag.
+
+### With latch
+
+[latch](https://github.com/machineyearningengineer/latch) can issue and revoke these grants instead, and keep a receipt of each action with the tag. Job Harness needs no other setting. In a terminal on the browser host, with latch running (`latch up`), grant both agents there:
+
+```sh
+latch browser grant job-harness --identity 'jobs,jobs-*' --direct
+latch browser grant job-harness-watch --identity 'jobs,jobs-*' --observe --direct
+```
+
+Then switch each session over, once it has been served:
+
+```sh
+browser-relay latch on --key="$(latch browser key)" --session jobs
+latch browser trust HOST_KEY  # the command latch on prints; once per host
+```
+
+Restart that session's `jh browser serve`. `browser-relay status --session jobs` then shows `"provider":"latch"`, and `blocked` with the reason while agents are allowed nothing.
+
+- `jobs` is the default session and `jobs-*` every application's and run's, so the grant leaves your other browsers alone. Quote it, or your shell may expand the `*`. Don't grant every session you have: that would include your own logins. A browser you name with `--browser`, such as `mac-chrome`, needs its own name in the list.
+- **The switch is per session.** Relay decides for a new application's or run's session until you switch that one too. [browser-relay#172](https://github.com/machineyearningengineer/browser-relay/issues/172) asks for one switch per host. To let nothing in without latch, revoke Relay's own grants: `browser-relay revoke --agent job-harness`, and the same for `job-harness-watch`. A session you have not switched then refuses both agents.
+- `--direct` is needed because your agent starts `jh browser mcp` itself, not through latch. Any program running as you could use these agent names.
+- A grant lasts 30 days unless you pass `--days N` (at most 365). To change or renew one, revoke it first: `latch browser revoke agent job-harness`. That also cuts the agent off at once in every switched session. Revoking a single `jobs-…` session takes `jobs-*` out of the grants.
+- latch decides who may connect. It judges single actions only while a session's action policy is on (`browser-relay policy on`), which is off by default. Receipts are kept either way.
+- **From another computer, `watch`, `status` and `mcp` are refused in a switched session.** Relay asks latch on the machine where the command runs, and the session trusts only the browser host's latch. So `--ssh`, and a browser shared with `jh browser duplex`, don't work for them there. Run `jh browser watch` on the browser host, without `--ssh` or `--open`, and open the viewer from your computer: `jh browser view --application applications/example.md --ssh user@host`. The viewer needs no grant.
+- If latch stops, agents in a switched session can do nothing until it is back. Relay never falls back to its own grants there.
 
 Omit `--ssh` locally. Use `--identity PATH` with SSH when needed. Watch subscribes to MCP Events, checks for an existing pause (`get_status`, or `browser_status` on an older Relay) and prints an alert. macOS and Linux also attempt a desktop notification. With `--open` it also opens the matching viewer on each pause, one at a time, and keeps listening. It exits only when the session disconnects or Relay answers neither status name, so run it under a service manager that restarts it. Use `jh browser view` to connect directly.
 
