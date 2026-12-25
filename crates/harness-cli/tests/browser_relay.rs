@@ -77,6 +77,8 @@ struct Agent {
     input: ChildStdin,
     lines: Receiver<String>,
     id: u64,
+    /// Relay's control events up to when this agent connected.
+    cursor: Value,
     _child: Running,
 }
 impl Agent {
@@ -94,6 +96,7 @@ impl Agent {
             input: child.stdin.take().unwrap(),
             lines: lines(child.stdout.take().unwrap()),
             id: 0,
+            cursor: Value::Null,
             _child: Running(child),
         };
         let hello = agent.request(
@@ -104,6 +107,9 @@ impl Agent {
             hello["result"]["serverInfo"]["name"], "browser-relay",
             "{hello}"
         );
+        // Without a cursor, a poll starts from now and returns no events.
+        agent.cursor = agent.poll()["cursor"].clone();
+        assert!(agent.cursor.is_string());
         agent
     }
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -135,13 +141,14 @@ impl Agent {
     fn status(&mut self) -> Value {
         self.ok("get_status", json!({}))
     }
-    /// The purpose and session tag of each handoff Relay recorded.
+    fn poll(&mut self) -> Value {
+        let params = json!({"name":"browser.control","cursor":self.cursor});
+        self.request("events/poll", params)["result"].take()
+    }
+    /// The purpose and session tag of each handoff since this agent connected.
     fn handoffs(&mut self) -> Vec<(Value, Value)> {
-        let poll = self.request(
-            "events/poll",
-            json!({"name":"browser.control","cursor":null,"maxAgeMs":600000}),
-        );
-        poll["result"]["events"]
+        let poll = self.poll();
+        poll["events"]
             .as_array()
             .unwrap_or_else(|| panic!("{poll}"))
             .iter()
@@ -291,8 +298,10 @@ fn agents_and_watch_work_on_a_real_relay_with_built_in_grants() {
     );
     assert_eq!(agent.status()["mode"], "paused");
     assert_eq!(alerts.recv_timeout(WAIT).unwrap(), "Sign-in requested");
-    let signed_in = (json!("authentication"), json!(FROM_ENV));
-    assert_eq!(agent.handoffs(), [signed_in.clone()]);
+    assert_eq!(
+        agent.handoffs(),
+        [(json!("authentication"), json!(FROM_ENV))]
+    );
     hand_back(home, &mut agent);
     let page = agent.ok("inspect_page", json!({}));
     assert!(page["tree"].as_str().unwrap().contains("Applied"), "{page}");
@@ -308,10 +317,5 @@ fn agents_and_watch_work_on_a_real_relay_with_built_in_grants() {
     }));
     assert!(!error, "{text}");
     assert_eq!(alerts.recv_timeout(WAIT).unwrap(), "An answer is needed");
-    let handoffs = agent.handoffs();
-    assert_eq!(
-        handoffs.last(),
-        Some(&(json!("question"), json!(FROM_CALL))),
-        "{handoffs:?}"
-    );
+    assert_eq!(agent.handoffs(), [(json!("question"), json!(FROM_CALL))]);
 }
