@@ -33,6 +33,8 @@ browser-relay grant --agent job-harness-watch --observe
 
 A grant covers every eligible session on the host (one named in lower-case letters, digits and hyphens), including the one each application gets, and lasts 90 days unless you pass `--days N` (at most 366). `browser-relay grants` shows when each expires; run the same `grant` command again to renew it. Relays without grants ignore the name.
 
+A handoff also says which agent session asked for it. `jh browser mcp` passes `ACP_SESSION_TAG`, which `jh` sets for the agents it starts over ACP, or else the `org.job-harness/acp-session` key in the call's `_meta`. Relay reports it as `acpSession` in its control events. The tag is a label and grants nothing: an agent without a grant is refused whatever its tag.
+
 Omit `--ssh` locally. Use `--identity PATH` with SSH when needed. Watch subscribes to MCP Events, checks for an existing pause (`get_status`, or `browser_status` on an older Relay) and prints an alert. macOS and Linux also attempt a desktop notification. With `--open` it also opens the matching viewer on each pause, one at a time, and keeps listening. It exits only when the session disconnects or Relay answers neither status name, so run it under a service manager that restarts it. Use `jh browser view` to connect directly.
 
 Inspect, use the current epoch and one-use ticket, then call `hand_off` (`browser_handoff` on older Relay) with the epoch and a purpose of `authentication` or `question`. No private text belongs in a notification. The agent can keep preparing other roles in the same run while this browser waits. Use independent sessions within the concurrency limit. Only use `wait: true` for blocking handback or a dedicated approval client.
