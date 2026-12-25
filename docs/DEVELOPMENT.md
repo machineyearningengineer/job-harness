@@ -21,7 +21,13 @@ cargo test --manifest-path providers/local/native/Cargo.toml --locked
 
 ## CI
 
-CI runs only when started by hand: dispatch `.github/workflows/ci.yml` and pick `platforms` (`linux` by default, `macos`, `windows` or `all`) plus optional `desktop`, `models` and `packaging` checks.
+Every pull request runs the Linux checks and the `browser-relay` job. For more, dispatch `.github/workflows/ci.yml` and pick `platforms` (`linux` by default, `macos`, `windows` or `all`) plus optional `desktop`, `models` and `packaging` checks.
+
+The `browser-relay` job builds the Browser Relay commit pinned as `RELAY_COMMIT` and runs `jh browser serve`, `mcp` and `watch` against it and a real Chromium, under a temporary `HOME`. `make check` skips that test. Change the pin in a pull request to adopt a newer Relay. To run it yourself in a disposable Linux container or VM, put `browser-relay` on PATH, set `BROWSER_RELAY_FULL` to a Chromium, then:
+
+```sh
+cargo test --locked -p job-harness --test browser_relay -- --ignored
+```
 
 ## Release
 
