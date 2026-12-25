@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Relay workflows are back, without CAPTCHA pauses.** `jh browser mcp` lists and runs `run_workflow` when Browser Relay shows that it limits a script to `authentication` and `question` handoffs. Any other handoff ends the run without pausing the browser. On an older Relay, workflows are still refused.
+- **latch can decide for the jobs browsers.** [Browser handoff](docs/BROWSER-RELAY.md#with-latch) shows the two grants that cover the default, per-application and per-run sessions and nothing else. CI now tests them, and the caller tag in latch's receipts, against a real latch and Browser Relay.
 
 ## 0.8.3 — Setting changes without restarts
 

@@ -1144,6 +1144,7 @@ dependencies = [
  "clap",
  "job-harness-core",
  "job-harness-protocol",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
