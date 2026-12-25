@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -307,7 +308,7 @@ fn a_remote_outage_still_initializes() {
     let temp = tempfile::tempdir().unwrap();
     // A copy outside the checkout, so development selection does not apply.
     let installed = temp.path().join("job-harness");
-    std::fs::copy(env!("CARGO_BIN_EXE_job-harness"), &installed).unwrap();
+    support::install(&installed);
     let started = std::time::Instant::now();
     let mut child = Command::new(&installed)
         .arg("mcp")
